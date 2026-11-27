@@ -1,0 +1,10 @@
+# 本机（无管理员权限）构建配置
+#
+# 本机仓库路径含中文（E:\4PD0_个人发展\...），mingw 的 ld 无法处理非 UTF-8 路径，
+# 会报 "ld: cannot open output file ...: No such file or directory"，
+# 因此 target 目录必须放在纯 ASCII 路径下。
+#
+# 注意：PATH（dlltool/as）必须由 shell 提供，cargo 的 [env] 不会被 rustc 用于查找子进程，
+#       请通过仓库根目录的 build.ps1 构建。
+[build]
+target-dir = "C:/bt-target"

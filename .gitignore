@@ -1,0 +1,13 @@
+# Rust
+/target
+**/*.rs.bk
+
+# 本机 target 目录在 ASCII 路径（见 .cargo/config.toml），这里兜底
+C:/bt-target/
+
+# Spike 产物（日志与截图可随时重新生成）
+/spike/out/
+
+# 编辑器
+.vscode/
+*.user

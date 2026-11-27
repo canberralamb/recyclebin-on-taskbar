@@ -1,0 +1,156 @@
+//! 回收站状态与图标
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, HICON, DI_NORMAL};
+
+use crate::ui::surface::IconImage;
+use crate::util::{expand_env, from_wide, pcw, reg_string, w};
+
+const CLSID_ICON_KEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon";
+
+/// 回收站条目数（全部驱动器）
+pub fn item_count() -> i64 {
+    let mut info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        ..Default::default()
+    };
+    let hr = unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) };
+    if hr.is_err() {
+        return -1;
+    }
+    info.i64NumItems
+}
+
+pub fn is_empty() -> bool {
+    item_count() == 0
+}
+
+fn icon_location(state: &str) -> Option<String> {
+    // 先按状态取（Empty / Full），缺失回退到 (Default)
+    let loc = reg_string(HKEY_CURRENT_USER, CLSID_ICON_KEY, state)
+        .or_else(|| reg_string(HKEY_CURRENT_USER, CLSID_ICON_KEY, ""));
+    loc.map(|s| expand_env(&s))
+}
+
+fn parse_location(loc: &str) -> (String, i32) {
+    match loc.rfind(',') {
+        Some(i) => {
+            let idx = loc[i + 1..].trim().parse::<i32>().unwrap_or(0);
+            (loc[..i].trim().trim_matches('"').to_string(), idx)
+        }
+        None => (loc.trim().trim_matches('"').to_string(), 0),
+    }
+}
+
+fn hicon_to_image(hicon: HICON, px: i32) -> Option<IconImage> {
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: px,
+                biHeight: -px,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(Some(mem), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let old = SelectObject(mem, HGDIOBJ(dib.0));
+        std::ptr::write_bytes(bits as *mut u8, 0, (px * px * 4) as usize);
+        let _ = DrawIconEx(mem, 0, 0, hicon, px, px, 0, None, DI_NORMAL);
+        let bgra =
+            std::slice::from_raw_parts(bits as *const u8, (px * px * 4) as usize).to_vec();
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem);
+        let _ = ReleaseDC(None, screen);
+        Some(IconImage { w: px, h: px, bgra })
+    }
+}
+
+fn load_one(state: &str, px: i32) -> Option<IconImage> {
+    let loc = icon_location(state)?;
+    let (path, index) = parse_location(&loc);
+    let path_w = w(&path);
+    unsafe {
+        let mut hicon = HICON::default();
+        let hr = SHDefExtractIconW(
+            pcw(&path_w),
+            index,
+            0,
+            Some(&mut hicon),
+            None,
+            (px as u32) | ((px as u32) << 16),
+        );
+        if hr.is_err() {
+            return None;
+        }
+        let img = hicon_to_image(hicon, px);
+        let _ = DestroyIcon(hicon);
+        img
+    }
+}
+
+/// (空, 满)
+pub fn load_icons(px: i32) -> Option<(IconImage, IconImage)> {
+    let empty = load_one("Empty", px)?;
+    let full = load_one("Full", px).unwrap_or_else(|| {
+        IconImage {
+            w: empty.w,
+            h: empty.h,
+            bgra: empty.bgra.clone(),
+        }
+    });
+    Some((empty, full))
+}
+
+/// 托盘用 16px 图标（空桶形状）
+pub fn load_tray_icon(px: i32) -> Option<HICON> {
+    let loc = icon_location("Empty")?;
+    let (path, index) = parse_location(&loc);
+    let path_w = w(&path);
+    unsafe {
+        let mut hicon = HICON::default();
+        let hr = SHDefExtractIconW(
+            pcw(&path_w),
+            index,
+            0,
+            Some(&mut hicon),
+            None,
+            (px as u32) | ((px as u32) << 16),
+        );
+        if hr.is_err() {
+            return None;
+        }
+        Some(hicon)
+    }
+}
+
+/// 读取回收站显示名（"回收站" / "Recycle Bin"），用于菜单文案
+pub fn display_name() -> String {
+    let mut buf = [0u16; 260];
+    unsafe {
+        let pidl = SHGetKnownFolderItem::<IShellItem>(
+            &FOLDERID_RecycleBinFolder,
+            KF_FLAG_DEFAULT,
+            None,
+        )
+        .ok()
+        .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok());
+        if let Some(pw) = pidl {
+            return pw.to_string().unwrap_or_default();
+        }
+    }
+    let _ = &mut buf;
+    from_wide(&buf)
+}

@@ -1,0 +1,5 @@
+[workspace]
+members = ["app", "spike"]
+resolver = "2"
+
+# Phase 1 起正式工程为 app/；spike/ 为 Phase 0 的一次性验证工程，可在稳定后移除
