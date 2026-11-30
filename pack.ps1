@@ -29,6 +29,7 @@ $version = (Get-Item $exe).VersionInfo.FileVersion
 if (-not $version) { $version = '0.1.0' }
 $name = "recyclebin-on-taskbar-$version"
 $out = Join-Path $root "dist\$name"
+if (Test-Path $out) { Remove-Item $out -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 Copy-Item $exe $out -Force
