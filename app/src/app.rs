@@ -1,4 +1,4 @@
-//! 应用主控：消息窗口、托盘、任务栏同步、对齐守护
+﻿//! 应用主控：消息窗口、托盘、任务栏同步、对齐守护
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,7 +19,6 @@ use crate::config::{self, AlignGuard, Config};
 use crate::platform::{startup, taskbar};
 use crate::shell::{ops, recycle_state};
 use crate::tray::Tray;
-use crate::ui::dock::Dock;
 use crate::ui::recycle_overlay::{Overlay, WM_RELAYOUT};
 use crate::util::{data_dir, pcw, w};
 
@@ -33,8 +32,6 @@ const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 250;
 const INPUT_TIMER_ID: usize = 2;
 const INPUT_TIMER_MS: u32 = 30;
-const DOCK_TIMER_ID: usize = 3;
-const DOCK_TIMER_MS: u32 = 16; // ~60 fps
 const FULL_SCAN_EVERY: u32 = 40; // 40 × 250ms = 10s（explorer 重启由 TaskbarCreated 兜底）
 
 const ID_SHOW_BIN: usize = 100;
@@ -43,12 +40,6 @@ const ID_ALIGN_OFF: usize = 110;
 const ID_ALIGN_PROMPT: usize = 111;
 const ID_ALIGN_AUTO: usize = 112;
 const ID_APPLY_CENTER: usize = 113;
-const ID_MAGNIFY_TOGGLE: usize = 140;
-const ID_MAGNIFY_140: usize = 141;
-const ID_MAGNIFY_160: usize = 142;
-const ID_MAGNIFY_180: usize = 143;
-const ID_MAGNIFY_200: usize = 144;
-const ID_DOCK_FULL_TOGGLE: usize = 145;
 const ID_OPEN_BIN: usize = 120;
 const ID_RESTART_EXPLORER: usize = 121;
 const ID_OPEN_LOG: usize = 122;
@@ -58,8 +49,6 @@ const ID_EXIT: usize = 199;
 pub struct App {
     cfg: Rc<RefCell<Config>>,
     overlays: HashMap<isize, Box<Overlay>>,
-    docks: HashMap<isize, Box<Dock>>,
-    dock_timer_on: bool,
     tray: Option<Tray>,
     bin_empty: bool,
     last_align_warn: Option<Instant>,
@@ -84,8 +73,6 @@ impl App {
         Self {
             cfg,
             overlays: HashMap::new(),
-            docks: HashMap::new(),
-            dock_timer_on: false,
             tray: None,
             bin_empty: false,
             last_align_warn: None,
@@ -154,16 +141,6 @@ impl App {
                 self.overlays.remove(&k);
             }
 
-            let stale_docks: Vec<isize> = self
-                .docks
-                .keys()
-                .copied()
-                .filter(|k| !live.contains(k))
-                .collect();
-            for k in stale_docks {
-                self.docks.remove(&k);
-            }
-
             for info in infos {
                 let key = info.hwnd.0 as isize;
                 match self.overlays.get_mut(&key) {
@@ -182,28 +159,12 @@ impl App {
                         Err(e) => crate::logw!("创建叠加层失败: {e:?}"),
                     },
                 }
-
-                match self.docks.get_mut(&key) {
-                    Some(dock) => dock.refresh_geometry(info),
-                    None => match Dock::create(info, self.cfg.clone()) {
-                        Ok(mut dock) => {
-                            dock.set_suppressed(info.hidden);
-                            dock.prime();
-                            self.docks.insert(key, dock);
-                        }
-                        Err(e) => crate::logw!("创建 Dock 叠加层失败: {e:?}"),
-                    },
-                }
             }
         } else {
             for ov in self.overlays.values_mut() {
                 ov.refresh_geometry();
                 ov.update_hover_from_cursor();
                 ov.ensure_on_top();
-            }
-            for d in self.docks.values_mut() {
-                d.refresh_live();
-                d.ensure_on_top();
             }
         }
     }
@@ -216,39 +177,7 @@ impl App {
         for ov in self.overlays.values_mut() {
             ov.set_suppressed(suppressed);
         }
-        for d in self.docks.values_mut() {
-            d.set_suppressed(suppressed);
-        }
         crate::logi!("叠加层抑制: {suppressed}（任务栏靠左对齐）");
-    }
-
-    /// Dock 帧计时器：光标靠近任务栏时启动（停止由 step_docks 在收敛后决定）
-    fn update_dock_timer(&mut self, hwnd: HWND) {
-        if self.docks.is_empty() || self.dock_timer_on || !self.cfg.borrow().magnify_enabled {
-            return;
-        }
-        if self.cursor_near_taskbar() {
-            unsafe {
-                SetTimer(Some(hwnd), DOCK_TIMER_ID, DOCK_TIMER_MS, None);
-            }
-            self.dock_timer_on = true;
-        }
-    }
-
-    /// 推进所有 Dock；光标离开且动画收敛后关闭帧计时器
-    fn step_docks(&mut self, hwnd: HWND) {
-        let mut any_running = false;
-        for d in self.docks.values_mut() {
-            if d.step() {
-                any_running = true;
-            }
-        }
-        if !any_running && !self.cursor_near_taskbar() && self.dock_timer_on {
-            unsafe {
-                let _ = KillTimer(Some(hwnd), DOCK_TIMER_ID);
-            }
-            self.dock_timer_on = false;
-        }
     }
 
     /// 后台查询回收站状态再回投结果。
@@ -419,47 +348,6 @@ impl App {
             menu_add(hmenu, MF_STRING, ID_APPLY_CENTER, "立即设置任务栏居中…");
 
             menu_add(hmenu, MF_SEPARATOR, 0, "");
-            menu_add(
-                hmenu,
-                if cfg.magnify_enabled {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING | MF_UNCHECKED
-                },
-                ID_MAGNIFY_TOGGLE,
-                "程序坞放大动画",
-            );
-            let mag_sub = CreatePopupMenu().unwrap_or_default();
-            for (id, pct) in [
-                (ID_MAGNIFY_140, 140u32),
-                (ID_MAGNIFY_160, 160),
-                (ID_MAGNIFY_180, 180),
-                (ID_MAGNIFY_200, 200),
-            ] {
-                menu_add(
-                    mag_sub,
-                    if cfg.magnify_scale_percent == pct {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                    id,
-                    &format!("{:.1}×", pct as f32 / 100.0),
-                );
-            }
-            menu_add(hmenu, MF_POPUP, mag_sub.0 as usize, "放大倍数");
-            menu_add(
-                hmenu,
-                if cfg.dock_full {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING | MF_UNCHECKED
-                },
-                ID_DOCK_FULL_TOGGLE,
-                "完整 Dock（图标推开）",
-            );
-
-            menu_add(hmenu, MF_SEPARATOR, 0, "");
             menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
             menu_add(hmenu, MF_STRING, ID_RESTART_EXPLORER, "重启资源管理器…");
             menu_add(hmenu, MF_STRING, ID_OPEN_LOG, "打开日志文件夹");
@@ -535,45 +423,8 @@ impl App {
                     ops::restart_explorer();
                 }
             }
-            ID_DOCK_FULL_TOGGLE => {
-                let mut cfg = self.cfg.borrow_mut();
-                cfg.dock_full = !cfg.dock_full;
-                cfg.save();
-                let on = cfg.dock_full;
-                drop(cfg);
-                for d in self.docks.values_mut() {
-                    d.set_full_dock(on);
-                }
-                crate::logi!("完整 Dock 模式: {on}");
-            }
             ID_OPEN_BIN => ops::open_recycle_bin(),
-            ID_MAGNIFY_TOGGLE => {
-                let mut cfg = self.cfg.borrow_mut();
-                cfg.magnify_enabled = !cfg.magnify_enabled;
-                cfg.save();
-                let on = cfg.magnify_enabled;
-                drop(cfg);
-                crate::logi!("程序坞放大动画: {on}");
-                if !on {
-                    for d in self.docks.values_mut() {
-                        d.set_suppressed(false);
-                        d.reset();
-                    }
-                }
-            }
-            ID_MAGNIFY_140 | ID_MAGNIFY_160 | ID_MAGNIFY_180 | ID_MAGNIFY_200 => {
-                let pct = match id {
-                    ID_MAGNIFY_140 => 140u32,
-                    ID_MAGNIFY_180 => 180,
-                    ID_MAGNIFY_200 => 200,
-                    _ => 160,
-                };
-                let mut cfg = self.cfg.borrow_mut();
-                cfg.magnify_scale_percent = pct;
-                cfg.save();
-                drop(cfg);
-                crate::logi!("放大倍数: {}%", pct);
-            }            ID_RESTART_EXPLORER => {
+            ID_RESTART_EXPLORER => {
                 if ops::confirm(
                     hwnd,
                     "将强制结束并重启 explorer.exe，屏幕会短暂闪烁。继续吗？",
@@ -606,7 +457,6 @@ impl App {
         let full = self.tick % FULL_SCAN_EVERY == 0;
         self.sync_taskbars(full);
         self.update_input_timer(hwnd);
-        self.update_dock_timer(hwnd);
 
         if full {
             self.request_bin_refresh(hwnd);
@@ -630,7 +480,6 @@ impl App {
             }
             self.zorder_hook = HWINEVENTHOOK(std::ptr::null_mut());
         }
-        self.docks.clear();
         if let Some(mut tray) = self.tray.take() {
             tray.remove();
         }
@@ -709,9 +558,6 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             for ov in app.overlays.values_mut() {
                 ov.ensure_on_top();
             }
-            for d in app.docks.values_mut() {
-                d.ensure_on_top();
-            }
             LRESULT(0)
         }
         SHOW_MENU_MSG => {
@@ -725,8 +571,6 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 for ov in app.overlays.values_mut() {
                     ov.poll_input();
                 }
-            } else if wp.0 == DOCK_TIMER_ID {
-                app.step_docks(hwnd);
             }
             LRESULT(0)
         }

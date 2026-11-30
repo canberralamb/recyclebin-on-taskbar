@@ -3,14 +3,12 @@
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 
-mod anim;
 mod app;
 mod config;
 mod platform;
 mod selftest;
 mod shell;
 mod tray;
-mod uia;
 mod ui;
 mod util;
 

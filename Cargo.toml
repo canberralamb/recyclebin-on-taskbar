@@ -1,11 +1,11 @@
-[workspace]
-members = ["app", "spike", "hook", "xamlprobe"]
+﻿[workspace]
+members = ["app", "spike"]
 resolver = "2"
 
 # Phase 1 起正式工程为 app/；spike/ 为 Phase 0 的一次性验证工程，可在稳定后移除
 
 # 注意：profile 必须放在 workspace 根；写在成员 crate 里会被忽略（曾因此让 release 优化失效）。
-# opt-level 用 2 而不是 "z"：Dock 的逐像素缩放是热点，少量体积换性能更划算。
+# opt-level 用 2 而不是 "z"：图标混合是热点，少量体积换性能更划算。
 [profile.release]
 opt-level = 2
 lto = "fat"

@@ -1,10 +1,9 @@
-# better-taskbar 技术方案与实施路线
+﻿# better-taskbar 技术方案与实施路线
 
 > 目标系统：Windows 11 24H2 (build 26100, 家庭中文版) · 目标定位：便携式托盘常驻小工具（非浏览器/编辑器插件）
 >
 > **Phase 0 已完成**：全部关键假设已在本机实测，结论与数据见 [SPIKE.md](./SPIKE.md)。本文档已按实测结果修订（见 SPIKE §8）。
 > **Phase 1 已完成**：功能1 MVP 已实现并通过验收（含真实拖拽、explorer 重启恢复），见 [PHASE1.md](./PHASE1.md)。
-> **Phase 2 已完成**：功能2 Dock 式放大动画已实现并通过验收（含点击穿透、缓存失效），见 [PHASE2.md](./PHASE2.md)。
 
 ---
 
@@ -198,16 +197,13 @@ better-taskbar/
 │  ├─ ui/
 │  │   ├─ layered.rs                 分层窗口基类（DIB 合成、脏矩形提交、命中测试）
 │  │   ├─ recycle_bin.rs
-│  │   ├─ dock.rs                    放大动画渲染
 │  │   └─ theme.rs                   亮/暗主题、强调色
 │  ├─ shell/
 │  │   ├─ recycle_state.rs           SHQueryRecycleBin、图标解析、SHChangeNotify
 │  │   ├─ context_menu.rs            原生 IContextMenu
 │  │   ├─ drop_target.rs             #[implement(IDropTarget)] → IFileOperation
 │  │   └─ ops.rs                     打开 / 清空 / 还原
-│  ├─ uia/taskbar_buttons.rs         UIA 枚举 + 缓存 + 失效订阅
 │  ├─ input/hover.rs                 分级采样的光标跟踪
-│  ├─ anim/spring.rs                 弹簧 / 高斯凸起数学（内置 #[cfg(test)]）
 │  ├─ config.rs                      HKCU 注册表 + 变更通知
 │  └─ tray.rs                        托盘菜单
 ├─ res/                              .ico、app.manifest
@@ -223,11 +219,11 @@ better-taskbar/
 
 | 指标 | v1 目标 | 测量方式 |
 |---|---|---|
-| 空闲工作集 | ≤ 30 MB（实测 23.5 MB，私有仅 3.9 MB；UIA 代理约占 7 MB） | 任务管理器 / Process Explorer |
+| 空闲工作集 | ≤ 20 MB（实测 15.9 MB，私有仅 2.3 MB） | 任务管理器 / Process Explorer |
 | 空闲 CPU（10 分钟均值） | ≤ 0.3 % 单核（实测 ≈0 %；悬停静止 0.4 %） | 任务管理器 |
-| 动画期间 CPU | ≤ 3 % 单核（实测 2.73 %） | 任务管理器 |
+| 图标重绘期间 CPU | ≤ 3 % 单核 | 任务管理器 |
 | GPU 专用内存 | 0 MB | 任务管理器"GPU 专用内存" |
-| exe 体积 | ≤ 1 MB（实测 480 KB，`opt-level=2`+`lto=fat`+`strip`） | 文件属性 / `cargo bloat` |
+| exe 体积 | ≤ 1 MB（实测 422 KB，`opt-level=2`+`lto=fat`+`strip`） | 文件属性 / `cargo bloat` |
 | 冷启动 → 图标出现 | < 300 ms | 自计时日志 |
 | 常驻 GDI / User 对象 | < 100 / < 50 | 任务管理器"详细信息"列 |
 
@@ -393,13 +389,22 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 追加修复（2026-11-28）：TranslucentTB 亚克力盖住图标（z 序守护，§6.9.1）、启动 11 s 白屏（回收站查询改异步）。
 遗留（需人工确认）：空满图标切换、桌面与第三方来源拖拽、多屏与混合 DPI、TranslucentTB 共存、左对齐抑制。
 
-### Phase 2 · 功能2 放大动画（✅ 已完成，见 [PHASE2.md](./PHASE2.md)）
+### Phase 2 · 功能2 放大动画（❌ 已取消）
 
-已交付：任务栏按钮 UIA 枚举与缓存（结构变化/20 s TTL 失效）、截图切片（圆角蒙版）、高斯凸起 + 临界阻尼弹簧、Dock 叠加层（`WS_EX_TRANSPARENT` 点击穿透、z 序守护）、配置与托盘菜单。
+2026-11-30 决定不再做 Dock 放大动画，相关代码、文档与验证工程已全部移除
+（`ui/dock.rs`、`anim/`、`uia/`、`shell/icon_source.rs`、`hook/`、`xamlprobe/`）。
 
-实测验收：放大生效且**点击穿透**（悬停放大时点击仍能激活应用）、任务栏内容变化后坐标刷新、关闭开关零开销；空闲 **≈0 %**、静止悬停 0.4 %、动画中 **2.73 %** 单核；exe 480 KB / 私有 3.9 MB。
-与 v1 设计的偏差：改为"原位放大"并让图层完全透明穿透——既得到 Dock 观感，又保留 PLAD §2.3 要求的"无需点击转发"。
-遗留：无横向位移、切片来自 32 px 屏幕截图偏软、多屏与自动隐藏未实测。
+取消原因（两轮实现都验证过，记录在此避免重复踩坑）：
+
+1. **覆盖式放大有几何上限**：只重绘放大的图标时，未放大的位置下面仍是原生像素，
+   放大图标必须盖住自己原位 → 位移量被锁死在图标自身增宽量以内，做不出 macOS 式推开。
+2. **绕过上限的做法代价不成比例**：改为"抹平图标带 + 全量重绘"后确实做到了像素级无缝
+   （空闲与原生差异平均 0.00、最大 1），但需要接管运行指示条、处理任务栏圆角、
+   并让动画开销从 3 % 涨到 8.4 %——与"足够轻量"的硬性要求冲突。
+3. **真正原生的方案要注入 explorer**：任务栏是 System XAML，改布局必须拿到 `UIElement`，
+   而 `windows` crate 不投影 `Windows.UI.Xaml`，IID 又无法可靠推导（用真值
+   `ICoreWindow = 79b9d5f2-…` 穷举验证过），需要额外装 Windows SDK 才能继续，
+   且每次 Windows 累积更新都可能失效。
 
 ### Phase 3 · 尺寸调节（2 天 + 4–6 天）
 - 3a（主程序内，必做）：设置页切换 `TaskbarSi` 三档（提示需重启 explorer）+ 自绘元素独立缩放滑杆（0.8×–1.5×，即时生效）。
