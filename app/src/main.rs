@@ -88,6 +88,51 @@ fn main() {
         return;
     }
 
+    // Phase 3：任务栏尺寸三档（TaskbarSi）。需重启 explorer 生效。
+    if let Some(cmd) = args.iter().find(|a| a.starts_with("--taskbar-size=")) {
+        let si: u32 = cmd
+            .rsplit('=')
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1);
+        if !config::taskbar_si_supported() {
+            crate::logw!(
+                "本机 Windows 11 已移除 TaskbarSi（build >= 22000），写入 si={si} 不会生效；真实任务栏高度需 Phase 3b 的 mod"
+            );
+            return;
+        }
+        let changed = config::set_taskbar_size(si);
+        crate::logi!(
+            "taskbar-size si={} changed={} (当前读取值={:?})",
+            si,
+            changed,
+            config::taskbar_si()
+        );
+        return;
+    }
+
+    // Phase 3：自绘元素缩放（只影响我们自己画的图标；运行中的实例会即时重排）
+    if let Some(cmd) = args.iter().find(|a| a.starts_with("--icon-scale=")) {
+        let pct: u32 = cmd
+            .rsplit('=')
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let mut cfg = config::Config::load();
+        cfg.icon_scale = (pct as f32 / 100.0).clamp(0.8, 1.5);
+        cfg.save();
+        crate::logi!("icon-scale {}% -> {}", pct, cfg.icon_scale);
+        let cls = w("BetterTaskbarMsg");
+        if let Ok(hwnd) = unsafe { FindWindowW(pcw(&cls), PCWSTR::null()) } {
+            if !hwnd.is_invalid() {
+                let _ = unsafe {
+                    PostMessageW(Some(hwnd), crate::app::RELOAD_CONFIG_MSG, WPARAM(0), LPARAM(0))
+                };
+            }
+        }
+        return;
+    }
+
     // 单实例：已有实例时，把命令转发给它
     let name = w(MUTEX_NAME);
     let mutex = unsafe { CreateMutexW(None, true, pcw(&name)) };

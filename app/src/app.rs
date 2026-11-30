@@ -27,6 +27,8 @@ pub const SHOW_MENU_MSG: u32 = WM_APP + 2;
 pub const BIN_RESULT_MSG: u32 = WM_APP + 3;
 /// z 序发生变化的通知（来自 SetWinEventHook 回调，跨线程投递）
 pub const ZORDER_MSG: u32 = WM_APP + 4;
+/// 外部改写了注册表配置，让运行中的实例重新加载并重排
+pub const RELOAD_CONFIG_MSG: u32 = WM_APP + 5;
 const SHCN_MSG: u32 = WM_APP + 10;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 250;
@@ -40,6 +42,14 @@ const ID_ALIGN_OFF: usize = 110;
 const ID_ALIGN_PROMPT: usize = 111;
 const ID_ALIGN_AUTO: usize = 112;
 const ID_APPLY_CENTER: usize = 113;
+const ID_SIZE_SMALL: usize = 150;
+const ID_SIZE_MEDIUM: usize = 151;
+const ID_SIZE_LARGE: usize = 152;
+const ID_SIZE_UNSUPPORTED: usize = 153;
+const ID_ICONSCALE_80: usize = 160;
+const ID_ICONSCALE_100: usize = 161;
+const ID_ICONSCALE_120: usize = 162;
+const ID_ICONSCALE_150: usize = 163;
 const ID_OPEN_BIN: usize = 120;
 const ID_RESTART_EXPLORER: usize = 121;
 const ID_OPEN_LOG: usize = 122;
@@ -348,6 +358,60 @@ impl App {
             menu_add(hmenu, MF_STRING, ID_APPLY_CENTER, "立即设置任务栏居中…");
 
             menu_add(hmenu, MF_SEPARATOR, 0, "");
+
+            // Phase 3：任务栏本体尺寸。Windows 11 已移除该设置，这里只如实说明状态。
+            if config::taskbar_si_supported() {
+                let size_sub = CreatePopupMenu().unwrap_or_default();
+                let cur_si = config::current_taskbar_size();
+                for (id, si, label) in [
+                    (ID_SIZE_SMALL, 0u32, "小"),
+                    (ID_SIZE_MEDIUM, 1u32, "中"),
+                    (ID_SIZE_LARGE, 2u32, "大"),
+                ] {
+                    menu_add(
+                        size_sub,
+                        if cur_si == si {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        id,
+                        label,
+                    );
+                }
+                menu_add(hmenu, MF_POPUP, size_sub.0 as usize, "任务栏尺寸（需重启 explorer）");
+            } else {
+                // 置灰而不是隐藏：让用户知道这个能力存在过、以及为什么不可用
+                menu_add(
+                    hmenu,
+                    MF_STRING | MF_GRAYED,
+                    ID_SIZE_UNSUPPORTED,
+                    "任务栏尺寸：Windows 11 已移除该设置",
+                );
+            }
+            // Phase 3：自绘元素（回收站图标）独立缩放，即时生效
+            let scale_sub = CreatePopupMenu().unwrap_or_default();
+            let cur_scale = (cfg.icon_scale * 100.0).round() as u32;
+            for (id, pct) in [
+                (ID_ICONSCALE_80, 80u32),
+                (ID_ICONSCALE_100, 100),
+                (ID_ICONSCALE_120, 120),
+                (ID_ICONSCALE_150, 150),
+            ] {
+                menu_add(
+                    scale_sub,
+                    if cur_scale == pct {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    id,
+                    &format!("{:.1}x", pct as f32 / 100.0),
+                );
+            }
+            menu_add(hmenu, MF_POPUP, scale_sub.0 as usize, "回收站图标缩放");
+
+            menu_add(hmenu, MF_SEPARATOR, 0, "");
             menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
             menu_add(hmenu, MF_STRING, ID_RESTART_EXPLORER, "重启资源管理器…");
             menu_add(hmenu, MF_STRING, ID_OPEN_LOG, "打开日志文件夹");
@@ -422,6 +486,48 @@ impl App {
                 ) {
                     ops::restart_explorer();
                 }
+            }
+            ID_SIZE_SMALL | ID_SIZE_MEDIUM | ID_SIZE_LARGE => {
+                let si = match id {
+                    ID_SIZE_SMALL => 0u32,
+                    ID_SIZE_LARGE => 2,
+                    _ => 1,
+                };
+                let label = match si {
+                    0 => "小",
+                    2 => "大",
+                    _ => "中",
+                };
+                if !config::set_taskbar_size(si) {
+                    crate::logi!("任务栏尺寸已是「{label}」，无需改动");
+                    return;
+                }
+                crate::logi!("任务栏尺寸 -> {label}（TaskbarSi={si}），需重启 explorer 生效");
+                if ops::confirm(
+                    hwnd,
+                    &format!(
+                        "已把任务栏尺寸设为「{label}」。\n\n需要重启资源管理器才能生效（屏幕会短暂闪烁）。现在重启吗？"
+                    ),
+                    "better-taskbar",
+                ) {
+                    ops::restart_explorer();
+                }
+            }
+            ID_ICONSCALE_80 | ID_ICONSCALE_100 | ID_ICONSCALE_120 | ID_ICONSCALE_150 => {
+                let pct = match id {
+                    ID_ICONSCALE_80 => 80u32,
+                    ID_ICONSCALE_120 => 120,
+                    ID_ICONSCALE_150 => 150,
+                    _ => 100,
+                };
+                {
+                    let mut cfg = self.cfg.borrow_mut();
+                    cfg.icon_scale = pct as f32 / 100.0;
+                    cfg.save();
+                }
+                // 尺寸变了要立刻重排叠加层，而不是等下一次设置变更
+                self.relayout_all();
+                crate::logi!("回收站图标缩放: {pct}%");
             }
             ID_OPEN_BIN => ops::open_recycle_bin(),
             ID_RESTART_EXPLORER => {
@@ -558,6 +664,13 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             for ov in app.overlays.values_mut() {
                 ov.ensure_on_top();
             }
+            LRESULT(0)
+        }
+        RELOAD_CONFIG_MSG => {
+            let loaded = Config::load();
+            crate::logi!("外部配置变更，重新加载：icon_scale={}", loaded.icon_scale);
+            *app.cfg.borrow_mut() = loaded;
+            app.relayout_all();
             LRESULT(0)
         }
         SHOW_MENU_MSG => {
