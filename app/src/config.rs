@@ -63,6 +63,23 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Self {
         let mut c = Self::default();
+        // 改名迁移：新键里没有值时，把旧键（Software\BetterTaskbar）的值读过来并写回新键
+        if reg_u32(HKEY_CURRENT_USER, CFG_KEY, "ShowRecycleBin").is_none() {
+            if let Some(v) = reg_u32(HKEY_CURRENT_USER, LEGACY_CFG_KEY, "ShowRecycleBin") {
+                c.show_recycle_bin = v != 0;
+                if let Some(v) = reg_u32(HKEY_CURRENT_USER, LEGACY_CFG_KEY, "AlignGuard") {
+                    c.align_guard = AlignGuard::from_u32(v);
+                }
+                if let Some(v) =
+                    reg_u32(HKEY_CURRENT_USER, LEGACY_CFG_KEY, "AlignPromptCooldownSecs")
+                {
+                    c.align_prompt_cooldown_secs = v.clamp(30, 86_400);
+                }
+                c.save();
+                crate::logi!("配置已从 Software\\BetterTaskbar 迁移到 Software\\RecycleBinOnTaskbar");
+                return c;
+            }
+        }
         if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "ShowRecycleBin") {
             c.show_recycle_bin = v != 0;
         }
