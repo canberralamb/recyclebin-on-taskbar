@@ -169,31 +169,76 @@ Shell_TrayWnd:              WndProc 落在 comctl32（被子类化过，没用�
 | 跨进程取 XAML 对象 | 没有任何公开 API |
 
 结论：WinUI3 **没有**"枚举本进程 XAML 根"的入口，必须靠 hook。
+但任务栏实际用的是 System XAML，而 System XAML 的 `CoreWindow` 有公开入口——
+见 §2.5。
 
-### 2.5 剩下要做的事
+### 2.5 关键突破：能在任务栏的 XAML 线程上取到 CoreWindow
+
+用"子类化 CoreWindow + SendMessage"把代码送到它自己的线程（`GetForCurrentThread`
+只在该线程有效），探测后**恢复原窗口过程**，实测得到：
+
+```
+[UI线程] 线程 id=17252 窗口=0x3059e
+[UI线程] CoreWindow::GetForCurrentThread 成功
+[UI线程] CoreWindow.Bounds = (0, 1392) 1x1
+[UI线程] CoreWindow 真实类型: Some("Windows.UI.Core.CoreWindow")
+[UI线程] CoreWindow vtable=0x7ffcee6be928  Windows.UI.dll+0xce928
+[UI线程] vtable[8] 返回对象 -> Windows.Foundation.Collections.IPropertySet   ← 即 CustomProperties
+已恢复 CoreWindow 原窗口过程
+```
+
+`Bounds.y = 1392` 正是任务栏顶边，确认这条线程就是任务栏 UI 线程。
+
+**两个结论**：
+
+1. 任务栏的 XAML 是 **System XAML（`Windows.UI.Xaml.dll`）**，不是 WinUI3。
+   证据：`Taskbar.View.dll` 的导入表里**没有任何 XAML 运行时**
+   （只有 `DllGetActivationFactory` + CRT + d2d1），它只是给 explorer 提供类型；
+   `Windows.UI.Core.CoreWindow` 的 `GWLP_USERDATA` 指向 `Windows.UI.Xaml.dll+0xc89050` 的对象，
+   且该对象 +0x20…+0xf8 一排字段全是 `Windows.UI.Xaml.dll` 里的对象。
+2. **`CoreWindow.Content` 这条路走不通**：按字母序推测槽 8 应是 `Content`，
+   但实测槽 8 返回 `IPropertySet`（即 `CustomProperties`），说明 `ICoreWindow`
+   的原生 vtable 里**没有** `Content` 槽位，windows-rs 的投影与原生是对齐的。
+   `Content` 不在能按槽位猜的位置上。
+
+### 2.6 两个把 explorer 打崩过的坑（已修）
+
+| 坑 | 后果 | 修法 |
+|---|---|---|
+| `EnumPropsExW` 对**原子名**属性把 ATOM 当 `PCWSTR` 传回，直接 `to_string()` 解引用 | explorer 崩在 `ucrtbase.dll`（`0xc0000005`），两次 | 用 `HIWORD(name)==0` 判原子，走 `GlobalGetAtomNameW` 解析 |
+| 对**非 WinRT 的裸 C++ 对象**调 `IInspectable::GetRuntimeClassName`（vtable 槽 4） | 槽 4 在那些对象上是别的内部函数，乱调 → explorer 崩 | 只在确认为 WinRT 对象（如 `CoreWindow`）时读类型名；深度扫描里一律不调 |
+
+修完后连续 3 次注入验证：explorer PID 不变、无残留模块、探测都跑完。
+
+### 2.7 剩下要做的事
 
 拿到 XAML 元素指针的候选路线：
 
 | 路线 | 做法 | 代价 |
 |---|---|---|
-| A. 锚点 + 指针回溯（已选定） | 从已定位的 `Windows.UI.dll` RVA `0x19bb0` 反汇编，找到 bridge 对象指针的存放位置，再顺着走到 island / root `UIElement` | CBS 版 WinUI3 **没有公有 PDB**，只能靠反汇编与偏移，Windows 累积更新会失效 |
-| B. 早期注入 + 全量 hook | 在 explorer 启动早期注入，hook `DllGetActivationFactory` / `RoGetActivationFactory`，把激活过的 XAML 对象都记下来 | 需要"监控 explorer 启动并抢先注入"，复杂度与崩溃面显著上升 |
-| C. 只借 DWM 缩放 | `DwmRegisterThumbnail` 把真实按钮区域缩放贴到叠加层 | 缩略图只能按窗口注册，拿不到单按钮粒度，且仍受"必须盖住原位"约束 |
+| A. 锚点 + 指针回溯（已选定） | 从已定位的 `Windows.UI.dll` RVA `0x19bb0` 反汇编，找到 bridge 对象指针的存放位置，再顺着走到 island / root `UIElement` | System XAML **没有公有 PDB**，只能靠反汇编与偏移，Windows 累积更新会失效 |
+| B. 早期注入 + 全量 hook | 在 explorer 启动早期注入，hook `Windows.UI.Xaml.dll` 里 island 的创建入口，把激活过的对象记下来 | 需要"监控 explorer 启动并抢先注入"，复杂度与崩溃面显著上升 |
+| C. 手写 System XAML 绑定 | 从 `C:\Windows\System32\WinMetadata\Windows.UI.Xaml.winmd` 提取接口成员顺序 + 用 WinRT IID 算法算出 IID，自己实现 `UIElement`/`FrameworkElement` 的最小绑定 | 一次性工作量较大，但之后调 `Width/Height/Margin`、走 `VisualTreeHelper` 都是稳定调用，不依赖版本偏移——**最抗 Windows 更新** |
+
+**推荐改为 C 优先**：既然已经能拿到 `CoreWindow`（真实 WinRT 对象）在正确线程上，
+缺的只是 `Windows.UI.Xaml` 这一层的绑定。而 C 是纯 API 层级的工作，不需要猜偏移，
+也不会因为 Windows 累积更新而失效——比 A 的"每版重新逆向"划算得多。
+A 可以作为 C 走不通时的兜底。
 
 拿到 root 元素之后改 `Width/Height/Margin` 就是普通 XAML 操作，
 位移与缩放全部由 XAML 布局引擎完成，覆盖方案的"必须盖住原位"约束随之消失。
 
-**进度判断**：A 路线的前置条件（注入可行、锚点已定位、公开 API 已排除）都已验证完，
-剩下的是 `Windows.UI.dll` / `Microsoft.UI.Xaml.dll` 的反汇编与偏移提取——
-属于需要反复试错、且没有单次可验证终点的活儿，建议作为独立工作项单开，
-不要和已稳定的叠加层方案混在一次改动里。
+**进度判断**：前置条件（注入可行、可安全卸载、锚点已定位、公开 API 已排除、
+能在任务栏 XAML 线程上拿到 CoreWindow、确认为 System XAML）全部验证完，
+可以开始 C 路线了。
 
-### 2.6 风险与回退
+### 2.8 风险与回退
 
 - 注入 explorer 一旦让 XAML 线程抛异常，任务栏会重启（explorer 自动重启，桌面短暂闪烁）。
-  所有改动必须包在 `catch` 边界内，并且提供"一键卸载 + 重启 explorer"。
-- 依赖 `Microsoft.UI.Xaml.dll` 的内部布局，Windows 累积更新可能失效 →
-  hook 侧必须做版本检测，未知版本一律不启用，退回当前的叠加层方案。
+  本轮就踩到两次，都是"把非 WinRT 对象当 WinRT 用"造成的 —— 见 §2.6。
+  所有探测都必须守住"只读 + 守卫 + 可卸载"，并且提供 `--unload` 兜底。
+- 依赖任务栏内部布局的改动，Windows 累积更新可能失效 →
+  hook 侧必须做版本/形状检测，未知情况一律不启用，退回当前的叠加层方案。
 - 与 TranslucentTB 共存需要重新验证：两者都会碰任务栏视觉树。
 
 ---

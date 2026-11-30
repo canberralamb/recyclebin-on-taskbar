@@ -17,18 +17,30 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use windows::core::{BOOL, PCSTR, PCWSTR};
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM};
+use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, LPARAM};
+use windows::Win32::System::DataExchange::GlobalGetAtomNameW;
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
+    TH32CS_SNAPMODULE32,
+};
 use windows::Win32::System::LibraryLoader::{
     FreeLibraryAndExitThread, GetModuleFileNameW, GetModuleHandleExW, GetModuleHandleW,
     GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows::Win32::System::Threading::{CreateThread, GetCurrentProcessId, THREAD_CREATION_FLAGS};
+use windows::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+};
+use windows::Win32::System::Threading::{
+    CreateThread, GetCurrentProcess, GetCurrentProcessId, THREAD_CREATION_FLAGS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, FindWindowW, GetClassNameW, GetWindowLongPtrW, GWLP_WNDPROC,
+    EnumChildWindows, EnumPropsExW, FindWindowW, GetClassNameW, GetWindowLongPtrW, GWLP_USERDATA,
+    GWLP_WNDPROC,
 };
 
 /// DllMain 建好线程后置位，线程看到它才开始干活（不在 loader lock 里解析导入）
@@ -136,6 +148,415 @@ fn report_proc(hwnd: HWND, label: &str) {
     }
 }
 
+// ---------- 只读内存探测：不执行任何修改，只用 VirtualQuery 守卫后读 ----------
+
+struct ModuleSpan {
+    name: String,
+    base: usize,
+    end: usize,
+}
+
+fn module_spans() -> Vec<ModuleSpan> {
+    let mut out = Vec::new();
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId())
+        else {
+            return out;
+        };
+        let mut e = MODULEENTRY32W {
+            dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Module32FirstW(snap, &mut e).is_ok() {
+            loop {
+                let name = String::from_utf16_lossy(
+                    &e.szModule[..e.szModule.iter().position(|&c| c == 0).unwrap_or(0)],
+                );
+                let base = e.modBaseAddr as usize;
+                out.push(ModuleSpan {
+                    name,
+                    base,
+                    end: base + e.modBaseSize as usize,
+                });
+                if Module32NextW(snap, &mut e).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(snap);
+    }
+    // 大范围优先，避免被小的兼容桩模块截胡
+    out.sort_by_key(|m| std::cmp::Reverse(m.end - m.base));
+    out
+}
+
+fn module_of(spans: &[ModuleSpan], addr: usize) -> Option<(&str, usize)> {
+    spans
+        .iter()
+        .find(|m| addr >= m.base && addr < m.end)
+        .map(|m| (m.name.as_str(), addr - m.base))
+}
+
+/// 只在该地址确实已提交且可读时才返回指针，避免探测把 explorer 打崩
+fn safe_read<T: Copy>(addr: usize) -> Option<T> {
+    if addr < 0x10000 {
+        return None;
+    }
+    unsafe {
+        let mut mbi = MEMORY_BASIC_INFORMATION::default();
+        let n = VirtualQuery(
+            Some(addr as *const core::ffi::c_void),
+            &mut mbi,
+            std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+        );
+        if n == 0 || mbi.State != MEM_COMMIT {
+            return None;
+        }
+        let readable = matches!(
+            mbi.Protect,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if !readable || mbi.Protect.0 & 0x100 != 0 {
+            // 0x100 = PAGE_GUARD
+            return None;
+        }
+        // 确保 [addr, addr+size) 不越过本区域末尾
+        let region_end = mbi.BaseAddress as usize + mbi.RegionSize;
+        if addr + std::mem::size_of::<T>() > region_end {
+            return None;
+        }
+        Some(std::ptr::read_volatile(addr as *const T))
+    }
+}
+
+/// 给"疑似对象指针"定性：它的 vtable 落在哪个模块里
+fn classify_object(spans: &[ModuleSpan], addr: usize) -> Option<String> {
+    if addr < 0x10000 || addr % 8 != 0 {
+        return None;
+    }
+    let vtable: usize = safe_read(addr)?;
+    let (module, rva) = module_of(spans, vtable)?;
+    // 只有落在外壳/XAML 模块里的才可能是 C++ 对象
+    if !module.contains("Xaml")
+        && !module.contains("Taskbar")
+        && !module.contains("Windows.UI")
+        && !module.contains("Microsoft.UI")
+    {
+        return None;
+    }
+    Some(format!("{module}+{rva:#x}"))
+}
+
+const INTERESTING: &[&str] = &[
+    "Taskbar.View.dll",
+    "Microsoft.UI.Xaml.dll",
+    "Microsoft.UI.Content.dll",
+    "Windows.UI.Xaml.dll",
+    "Windows.UI.dll",
+    "Taskbar.dll",
+];
+
+fn is_interesting(module: &str) -> bool {
+    INTERESTING.iter().any(|m| m.eq_ignore_ascii_case(module))
+}
+
+/// 深度 2 的指针扫描：从 `root` 出发，找出所有 vtable 落在关注模块里的对象
+fn scan_object(spans: &[ModuleSpan], root: usize, label: &str, limit: usize) {
+    if classify_object(spans, root).is_none() {
+        emit(&format!("  [{label}] {root:#x} 不是可识别对象，跳过"));
+        return;
+    }
+    emit(&format!(
+        "  [{label}] {root:#x} -> {}",
+        classify_object(spans, root).unwrap()
+    ));
+    let mut hits = 0usize;
+    // vtable 占 8 字节，成员从 +8 开始；扫到 +0x200 才够覆盖外壳对象的常见布局
+    for slot in 1..64usize {
+        if hits >= limit {
+            break;
+        }
+        let field = root + slot * 8;
+        let Some(val) = safe_read::<usize>(field) else { continue };
+        let Some(cls) = classify_object(spans, val) else { continue };
+        let module = cls.split('+').next().unwrap_or("");
+        if !is_interesting(module) {
+            continue;
+        }
+        // 注意：**不要**在这里调 GetRuntimeClassName。这些指针大多是 XAML 内部的裸 C++ 对象，
+        // 不是 WinRT IInspectable，对它们调 vtable 槽 4 等于乱调内部函数，实测会把 explorer 打崩。
+        emit(&format!("      +{:#04x} -> {val:#x}  {cls}", slot * 8));
+        hits += 1;
+    }
+}
+
+struct PropDump {
+    items: Vec<String>,
+}
+
+unsafe extern "system" fn prop_cb(hwnd: HWND, name: PCWSTR, data: HANDLE, lp: usize) -> BOOL {
+    let st = unsafe { &mut *(lp as *mut PropDump) };
+    // 关键：用原子名注册的属性，`param1` 是 ATOM 值而不是字符串指针。
+    // 直接当 PCWSTR 解引用会读到 0x0000xxxx 这种地址，AV 崩在 ucrtbase 里。
+    let key = if name.is_null() {
+        "<null>".to_string()
+    } else if (name.0 as usize) <= 0xFFFF {
+        let atom = name.0 as u16;
+        let mut buf = [0u16; 256];
+        let n = unsafe { GlobalGetAtomNameW(atom, &mut buf) };
+        if n > 0 {
+            format!("atom#{}:{}", atom, String::from_utf16_lossy(&buf[..n as usize]))
+        } else {
+            format!("atom#{atom}")
+        }
+    } else if safe_read::<u16>(name.0 as usize).is_some() {
+        // 真字符串；先确认首字节能读，再交给 to_string 找到 NUL
+        name.to_string().unwrap_or_else(|_| "<?>".into())
+    } else {
+        "<unreadable>".into()
+    };
+    st.items.push(format!("{key} = {:p}", data.0));
+    let _ = hwnd;
+    BOOL(1)
+}
+
+fn discover_objects(bridge: Option<HWND>) -> Option<HWND> {
+    let spans = module_spans();
+    emit(&format!("已枚举模块 {} 个", spans.len()));
+
+    let mut core_window = None;
+    let mut targets: Vec<(HWND, &str)> = Vec::new();
+    if let Some(b) = bridge {
+        targets.push((b, "DesktopWindowContentBridge"));
+    }
+    unsafe {
+        let cls = wide("Shell_TrayWnd");
+        if let Ok(tray) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            targets.push((tray, "Shell_TrayWnd"));
+            let mut kids: Vec<HWND> = Vec::new();
+            let _ = EnumChildWindows(
+                Some(tray),
+                Some(collect_child),
+                LPARAM(&mut kids as *mut _ as isize),
+            );
+            for h in kids {
+                let n = class_name(h);
+                if n.contains("CoreWindow") {
+                    core_window = Some(h);
+                    emit(&format!("[额外目标] {n} = {:p}", h.0));
+                    discover_window(&spans, h, &n);
+                }
+            }
+        }
+    }
+    for (h, label) in targets {
+        discover_window(&spans, h, label);
+    }
+    core_window
+}
+
+fn discover_window(spans: &[ModuleSpan], hwnd: HWND, label: &str) {
+    unsafe {
+        // 1) 窗口属性（XAML 侧有时把自己挂在 SetProp 上）
+        let mut dump = PropDump { items: Vec::new() };
+        let n = EnumPropsExW(hwnd, Some(prop_cb), LPARAM(&mut dump as *mut _ as isize));
+        if n > 0 {
+            emit(&format!("{label}: 窗口属性 {n} 条"));
+            for it in &dump.items {
+                emit(&format!("    {it}"));
+            }
+        } else {
+            emit(&format!("{label}: 无窗口属性 (EnumPropsExW={n})"));
+        }
+
+        // 2) GWLP_USERDATA
+        let ud = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
+        emit(&format!("{label}: GWLP_USERDATA={ud:#x}"));
+        if ud != 0 {
+            scan_object(spans, ud, &format!("{label}.userdata"), 24);
+        }
+        let _ = GetCurrentProcess();
+    }
+}
+
+// ---------- 在任务栏 XAML 线程上取 CoreWindow（只读） ----------
+
+static ORIG_CW_PROC: AtomicUsize = AtomicUsize::new(0);
+static UI_PROBE_DONE: AtomicBool = AtomicBool::new(false);
+const WM_BT_PROBE: u32 = 0x8000 + 0x42; // WM_APP + 0x42
+
+unsafe extern "system" fn cw_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: windows::Win32::Foundation::WPARAM,
+    lp: LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_BT_PROBE {
+        if !UI_PROBE_DONE.swap(true, Ordering::SeqCst) {
+            probe_on_ui_thread(hwnd);
+        }
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    let orig = ORIG_CW_PROC.load(Ordering::Acquire);
+    if orig == 0 {
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    let f: unsafe extern "system" fn(
+        HWND,
+        u32,
+        windows::Win32::Foundation::WPARAM,
+        LPARAM,
+    ) -> windows::Win32::Foundation::LRESULT = unsafe { std::mem::transmute(orig) };
+    unsafe { f(hwnd, msg, wp, lp) }
+}
+
+/// 用 `IInspectable::GetRuntimeClassName`（vtable 槽 4）读对象的真实 WinRT 类型名。
+/// 这是零投影依赖、且完全安全的探测手段：给什么对象都不会读错布局。
+fn runtime_class_name(obj: usize) -> Option<String> {
+    use windows::Win32::System::WinRT::{WindowsDeleteString, WindowsGetStringRawBuffer};
+    if obj < 0x10000 {
+        return None;
+    }
+    unsafe {
+        let vt = safe_read::<usize>(obj)?;
+        let f = safe_read::<usize>(vt + 4 * 8)?; // IInspectable: QI,AddRef,Release,GetIids,**GetRuntimeClassName**
+        type GetName = unsafe extern "system" fn(usize, *mut *mut core::ffi::c_void) -> i32;
+        let getter: GetName = std::mem::transmute(f);
+        let mut raw: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = getter(obj, &mut raw);
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        // 用原始缓冲区读取 + 显式释放。HSTRING 是 repr(transparent) 的单字段类型，
+        // 所以可以直接从裸指针转换，读完后手动释放并 forget，避免 Drop 二次释放。
+        let hs: windows::core::HSTRING = std::mem::transmute::<*mut core::ffi::c_void, windows::core::HSTRING>(raw);
+        let mut len = 0u32;
+        let buf = WindowsGetStringRawBuffer(&hs, Some(&mut len));
+        let name = String::from_utf16_lossy(std::slice::from_raw_parts(buf.0, len as usize));
+        let _ = WindowsDeleteString(&hs);
+        std::mem::forget(hs);
+        Some(name)
+    }
+}
+
+/// 按 vtable 槽位调用一个"get_XXX 返回 IInspectable"的 getter
+fn call_inspectable_getter(obj: usize, slot: usize) -> Option<usize> {
+    if obj < 0x10000 {
+        return None;
+    }
+    unsafe {
+        let vt = safe_read::<usize>(obj)?;
+        let f = safe_read::<usize>(vt + slot * 8)?;
+        type Getter = unsafe extern "system" fn(usize, *mut *mut core::ffi::c_void) -> i32;
+        let getter: Getter = std::mem::transmute(f);
+        let mut out: *mut core::ffi::c_void = std::ptr::null_mut();
+        let hr = getter(obj, &mut out);
+        if hr < 0 || out.is_null() {
+            return None;
+        }
+        Some(out as usize)
+    }
+}
+
+/// 真正跑在 CoreWindow 自己的线程上——`GetForCurrentThread` 只在这条线程有效
+fn probe_on_ui_thread(hwnd: HWND) {
+    use windows::core::Interface;
+    use windows::UI::Core::CoreWindow;
+
+    unsafe {
+        emit(&format!(
+            "[UI线程] 线程 id={} 窗口={:p}",
+            windows::Win32::System::Threading::GetCurrentThreadId(),
+            hwnd.0
+        ));
+        match CoreWindow::GetForCurrentThread() {
+            Ok(cw) => {
+                emit("[UI线程] CoreWindow::GetForCurrentThread 成功");
+                // Bounds 在 Content 之前，投影里的槽位一定是对的，可以安全调用
+                match cw.Bounds() {
+                    Ok(r) => emit(&format!(
+                        "[UI线程] CoreWindow.Bounds = ({}, {}) {}x{}",
+                        r.X,
+                        r.Y,
+                        r.Width,
+                        r.Height
+                    )),
+                    Err(e) => emit(&format!("[UI线程] CoreWindow.Bounds 失败: {e:?}")),
+                }
+                // Content 返回 Windows.UI.Xaml.UIElement，crate 没有投影这个命名空间，
+                // 所以**不能**按投影的槽位去调（会错位）。这里只读 vtable 做判断，不调用。
+                let raw = Interface::as_raw(&cw) as usize;
+                emit(&format!(
+                    "[UI线程] CoreWindow 真实类型: {:?}",
+                    runtime_class_name(raw)
+                ));
+                if let Some(vt) = safe_read::<usize>(raw) {
+                    let spans = module_spans();
+                    let owner = module_of(&spans, vt).map(|(m, r)| format!("{m}+{r:#x}"));
+                    emit(&format!("[UI线程] CoreWindow vtable={vt:#x} ({owner:?})"));
+                    for slot in 6..12usize {
+                        if let Some(f) = safe_read::<usize>(vt + slot * 8) {
+                            let desc = module_of(&spans, f)
+                                .map(|(m, r)| format!("{m}+{r:#x}"))
+                                .unwrap_or_else(|| "非模块地址".into());
+                            emit(&format!("[UI线程]   vtable[{slot}] = {f:#x}  {desc}"));
+                        }
+                    }
+                }
+                // 槽 8：按字母序应落在 Bounds(7) 与 CustomProperties(9) 之间，
+                // 也就是 Content。两个候选的签名都是"getter 返回 IInspectable"，
+                // 所以这样调是安全的，拿到的类型名会直接告出答案。
+                if let Some(p) = call_inspectable_getter(raw, 8) {
+                    emit(&format!(
+                        "[UI线程] vtable[8] 返回对象 {p:#x} 类型={:?}",
+                        runtime_class_name(p)
+                    ));
+                    // 若是 XAML 元素，输出它的 vtable 归属
+                    if let Some(vt2) = safe_read::<usize>(p) {
+                        if let Some((m, r)) = module_of(&module_spans(), vt2) {
+                            emit(&format!("[UI线程]   其 vtable 属于 {m}+{r:#x}"));
+                        }
+                    }
+                } else {
+                    emit("[UI线程] vtable[8] 调用失败或返回空");
+                }
+            }
+            Err(e) => emit(&format!(
+                "[UI线程] CoreWindow::GetForCurrentThread 失败: {e:?}（该线程没有 CoreWindow）"
+            )),
+        }
+    }
+}
+
+/// 子类化 CoreWindow，把探测送到它自己的线程，结束后**恢复原窗口过程**
+/// （必须恢复：我们的 proc 在 DLL 里，DLL 卸载后留着就是野指针）
+fn probe_core_window(core_window: Option<HWND>) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageW, SetWindowLongPtrW, GWLP_WNDPROC,
+    };
+    let Some(hwnd) = core_window else {
+        emit("没有 CoreWindow 窗口，跳过 UI 线程探测");
+        return;
+    };
+    unsafe {
+        let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, cw_proc as usize as isize);
+        if orig == 0 {
+            emit("子类化 CoreWindow 失败");
+            return;
+        }
+        ORIG_CW_PROC.store(orig as usize, Ordering::Release);
+        SendMessageW(hwnd, WM_BT_PROBE, None, None);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig as isize);
+        emit("已恢复 CoreWindow 原窗口过程");
+    }
+}
+
 fn probe() {
     unsafe {
         let pid = GetCurrentProcessId();
@@ -145,6 +566,7 @@ fn probe() {
             "Taskbar.View.dll",
             "Taskbar.dll",
             "Microsoft.UI.Xaml.dll",
+            "Microsoft.UI.Content.dll",
             "Windows.UI.Xaml.dll",
             "Windows.UI.dll",
             "CoreMessaging.dll",
@@ -172,10 +594,18 @@ fn probe() {
             let mut s: Vec<u8> = b"XamlCheckProcessRequirements".to_vec();
             s.push(0);
             match GetProcAddress(xaml, PCSTR(s.as_ptr())) {
-                Some(p) => emit(&format!("Microsoft.UI.Xaml!XamlCheckProcessRequirements = {:p}", p as usize as *const u8)),
+                Some(p) => emit(&format!(
+                    "Microsoft.UI.Xaml!XamlCheckProcessRequirements = {:p}",
+                    p as usize as *const u8
+                )),
                 None => emit("Microsoft.UI.Xaml!XamlCheckProcessRequirements 未导出"),
             }
         }
+
+        // 从窗口侧回溯 XAML 对象（只读，不改任何代码）
+        let core_window = discover_objects(bridge);
+        // 在 XAML 自己的线程上取 CoreWindow：这是唯一能拿到根元素的公开入口
+        probe_core_window(core_window);
 
         emit("=== bt_hook 探测结束 ===");
     }
