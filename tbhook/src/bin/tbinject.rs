@@ -1,4 +1,4 @@
-//! tbhook 的一次性注入器（Phase 3b 方案 B）。
+﻿//! tbhook 的一次性注入器（Phase 3b 方案 B）。
 //!
 //! 只做 `CreateRemoteThread(LoadLibraryW)`；卸载走远程 `FreeLibrary`，
 //! 用 ToolHelp 的 `modBaseAddr` 定位模块（线程退出码只有 32 位，带不动 64 位基址）。
@@ -25,6 +25,42 @@ use windows::Win32::System::Threading::{
 
 fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn get_dword(subkey: &str, name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let sub = wide(subkey);
+    let val = wide(name);
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    (rc.0 == 0).then_some(data)
+}
+
+fn set_dword(subkey: &str, name: &str, value: u32) {
+    use windows::Win32::System::Registry::{RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD};
+    let sub = wide(subkey);
+    let val = wide(name);
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            REG_DWORD.0,
+            Some(&value as *const u32 as *const core::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
 }
 
 fn find_pid(name: &str) -> Option<u32> {
@@ -96,6 +132,23 @@ fn main() {
                 println!("explorer 里没有 tbhook.dll");
                 return;
             };
+            // 先让 DLL 自己还原它打的补丁并退出工作线程，再 FreeLibrary——
+            // 直接 FreeLibrary 会让 shell 跳进已 unmap 的 detour，实测会崩 explorer。
+            set_dword("Software\\BetterTaskbar\\Hook", "ReadyToUnload", 0);
+            set_dword("Software\\BetterTaskbar\\Hook", "Uninstall", 1);
+            let mut ready = false;
+            for _ in 0..50 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                if get_dword("Software\\BetterTaskbar\\Hook", "ReadyToUnload").unwrap_or(0) == 1 {
+                    ready = true;
+                    break;
+                }
+            }
+            if !ready {
+                println!("警告：DLL 没有在 5 秒内确认可卸载（可能没装 hook）");
+            } else {
+                println!("DLL 已还原补丁并退出工作线程");
+            }
             let free = GetProcAddress(k32, PCSTR(b"FreeLibrary\0".as_ptr())).unwrap();
             let p = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION, false, pid)
                 .expect("OpenProcess 失败");

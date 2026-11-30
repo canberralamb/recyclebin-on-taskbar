@@ -16,6 +16,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, AlignGuard, Config};
+use crate::hook_ctl;
 use crate::platform::{startup, taskbar};
 use crate::shell::{ops, recycle_state};
 use crate::tray::Tray;
@@ -50,6 +51,10 @@ const ID_ICONSCALE_80: usize = 160;
 const ID_ICONSCALE_100: usize = 161;
 const ID_ICONSCALE_120: usize = 162;
 const ID_ICONSCALE_150: usize = 163;
+const ID_TS_SCALE_80: usize = 170;
+const ID_TS_SCALE_100: usize = 171;
+const ID_TS_SCALE_125: usize = 172;
+const ID_TS_SCALE_150: usize = 173;
 const ID_OPEN_BIN: usize = 120;
 const ID_RESTART_EXPLORER: usize = 121;
 const ID_OPEN_LOG: usize = 122;
@@ -381,13 +386,37 @@ impl App {
                 }
                 menu_add(hmenu, MF_POPUP, size_sub.0 as usize, "任务栏尺寸（需重启 explorer）");
             } else {
-                // 置灰而不是隐藏：让用户知道这个能力存在过、以及为什么不可用
-                menu_add(
-                    hmenu,
-                    MF_STRING | MF_GRAYED,
-                    ID_SIZE_UNSUPPORTED,
-                    "任务栏尺寸：Windows 11 已移除该设置",
-                );
+                // Windows 11：走 Phase 3b 的注入 hook，倍率连续可调
+                let ts_sub = CreatePopupMenu().unwrap_or_default();
+                let cur_ts = (cfg.taskbar_scale * 100.0).round() as u32;
+                for (id, pct) in [
+                    (ID_TS_SCALE_80, 80u32),
+                    (ID_TS_SCALE_100, 100),
+                    (ID_TS_SCALE_125, 125),
+                    (ID_TS_SCALE_150, 150),
+                ] {
+                    let label = if pct == 100 {
+                        "1.0x（系统默认，不注入）".to_string()
+                    } else {
+                        format!("{:.2}x", pct as f32 / 100.0)
+                    };
+                    menu_add(
+                        ts_sub,
+                        if cur_ts == pct {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        id,
+                        &label,
+                    );
+                }
+                let title = if hook_ctl::is_active() {
+                    "任务栏尺寸（注入 hook 中）"
+                } else {
+                    "任务栏尺寸（需注入 explorer）"
+                };
+                menu_add(hmenu, MF_POPUP, ts_sub.0 as usize, title);
             }
             // Phase 3：自绘元素（回收站图标）独立缩放，即时生效
             let scale_sub = CreatePopupMenu().unwrap_or_default();
@@ -513,6 +542,27 @@ impl App {
                     ops::restart_explorer();
                 }
             }
+            ID_TS_SCALE_80 | ID_TS_SCALE_100 | ID_TS_SCALE_125 | ID_TS_SCALE_150 => {
+                let pct = match id {
+                    ID_TS_SCALE_80 => 80u32,
+                    ID_TS_SCALE_125 => 125,
+                    ID_TS_SCALE_150 => 150,
+                    _ => 100,
+                };
+                let scale = pct as f32 / 100.0;
+                {
+                    let mut cfg = self.cfg.borrow_mut();
+                    cfg.taskbar_scale = scale;
+                    cfg.save();
+                }
+                match hook_ctl::set_scale(scale) {
+                    Ok(msg) => crate::logi!("任务栏尺寸 {pct}%: {msg}"),
+                    Err(e) => {
+                        crate::logi!("任务栏尺寸 {pct}% 失败: {e}");
+                        ops::info(hwnd, &format!("调整任务栏尺寸失败：\n\n{e}"), "better-taskbar");
+                    }
+                }
+            }
             ID_ICONSCALE_80 | ID_ICONSCALE_100 | ID_ICONSCALE_120 | ID_ICONSCALE_150 => {
                 let pct = match id {
                     ID_ICONSCALE_80 => 80u32,
@@ -574,6 +624,14 @@ impl App {
         crate::logi!("收到 TaskbarCreated（explorer 重启）");
         if let Some(tray) = &self.tray {
             tray.readd();
+        }
+        // explorer 重启会丢掉注入的 hook；配置里还开着倍率就补回来
+        let scale = self.cfg.borrow().taskbar_scale;
+        if (scale - 1.0).abs() > f32::EPSILON {
+            match hook_ctl::set_scale(scale) {
+                Ok(msg) => crate::logi!("explorer 重启后重装 hook: {msg}"),
+                Err(e) => crate::loge!("explorer 重启后重装 hook 失败: {e}"),
+            }
         }
         self.sync_taskbars(true);
         self.request_bin_refresh(hwnd);

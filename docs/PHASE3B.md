@@ -196,3 +196,48 @@ Select-String "$dir\gen2\winrt\impl\Microsoft.UI.Xaml.0.h" 'guid_v<winrt::Micros
 - `tbinject`：一次注入 + `--unload` 卸载（ToolHelp `modBaseAddr` 定位模块，已实测卸载成功）。
 - 这两个产物**不随产品发布**，仅用于 Phase 3b 验证；文档化在 §7 的结论就来自它们。
 
+
+---
+
+## 10. 实施记录：符号级 hook 已跑通（本机实测）
+
+### 10.1 现在的形态
+
+| 组件 | 职责 |
+|---|---|
+| `app/src/hook_ctl.rs` | 解析 RVA（内置偏移表 → 注册表缓存 → 预留联网下载）、写配置、注入/卸载 `tbhook.dll` |
+| `tbhook/src/hook.rs` | 目标函数前 12 字节改成 `mov rax,detour; jmp rax`，detour 直接返回 `48 × dpi/96 × 倍率` |
+| 配置 | `HKCU\Software\BetterTaskbar\Hook`：`RvaFrameSize` / `RvaIconHeightTs` / `RvaIconHeightD` / `ScalePermille` / `Uninstall` / `ReadyToUnload` |
+| 触发重排 | `SendMessage(Shell_TrayWnd, WM_SETTINGCHANGE, SPI_SETLOGICALDPIOVERRIDE=0x10047, 0)` |
+
+### 10.2 实测数据（2560×1440 / 100% DPI / 26100.1301 / Taskbar.View 2124.16705.20.0）
+
+| 操作 | 任务栏高度 |
+|---|---|
+| 基线（无 hook） | 48 px |
+| `--taskbar-scale=125` | 60 px |
+| `--taskbar-scale=150` | 72 px |
+| `--taskbar-scale=80` | 38 px |
+| 回到 `--taskbar-scale=100` | 48 px（自动卸载 + 自动恢复） |
+
+全程 explorer pid 不变，无崩溃、无残留。
+
+### 10.3 三条被实测逼出来的安全规则（别走回头路）
+
+1. **不要用 trampoline**。早前 version 用「搬走若干条指令 + 跳回」的实现，
+   实测会有线程跑到 trampoline 末尾（`0x80000003`，`unknown` 模块，偏移正好是
+   trampoline+0x19）→ 崩 explorer。改成"整段替换 + 自己返回最终值"后消失。
+2. **卸载必须先还原补丁**。直接 `FreeLibrary` 会留下 `mov rax,<已 unmap 地址>`，
+   shell 下次调用即 `0xc0000005`（`tbhook.dll_unloaded`）。现在的协议是
+   `Uninstall=1` → DLL 还原补丁 + 发一次重排 → 置 `ReadyToUnload=1` → 宿主才 `FreeLibrary`。
+3. **打补丁期间挂起其它线程**（ToolHelp 枚举 + `SuspendThread`），
+   避免有线程正停在被覆盖的 12 字节里。
+
+### 10.4 还没做（下一步）
+
+- **未知 Windows build 的 RVA**：现在只有 2124.16705.20.0 的内置表；
+  设计上还差"宿主侧下载 `Taskbar.View.pdb` + `pdb` crate 解析 → 写缓存"，
+  这条做完才能覆盖任意 build（用户已选 hybrid：内置表优先，未知 build 才提示联网）。
+- **多显示器不同 DPI**：现在取 `Shell_TrayWnd` 所在显示器的 DPI，副屏任务栏未验证。
+- **与 TranslucentTB 共存**：hook 只改布局计算、不碰绘制，预期兼容，但 R5 契约仍需实测。
+- `--taskbar-size=`（`TaskbarSi` 三档）在 Win11 上依旧无效，保留只是给 Win10 用。

@@ -1,10 +1,11 @@
-//! better-taskbar 入口：单实例、DPI、崩溃兜底
+﻿//! better-taskbar 入口：单实例、DPI、崩溃兜底
 
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 
 mod app;
 mod config;
+mod hook_ctl;
 mod platform;
 mod selftest;
 mod shell;
@@ -129,6 +130,24 @@ fn main() {
                     PostMessageW(Some(hwnd), crate::app::RELOAD_CONFIG_MSG, WPARAM(0), LPARAM(0))
                 };
             }
+        }
+        return;
+    }
+
+    // Phase 3b：任务栏本体倍率（注入 hook 改 Taskbar.View.dll 的布局计算）
+    if let Some(cmd) = args.iter().find(|a| a.starts_with("--taskbar-scale=")) {
+        let pct: u32 = cmd
+            .rsplit('=')
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100);
+        let scale = (pct as f32 / 100.0).clamp(0.8, 1.5);
+        let mut cfg = config::Config::load();
+        cfg.taskbar_scale = scale;
+        cfg.save();
+        match hook_ctl::set_scale(scale) {
+            Ok(msg) => crate::logi!("taskbar-scale {pct}%: {msg}"),
+            Err(e) => crate::loge!("taskbar-scale {pct}% 失败: {e}"),
         }
         return;
     }

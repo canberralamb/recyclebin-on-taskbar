@@ -349,7 +349,10 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 | 失效策略 | 符号解析失败 / RVA 缓存与模块版本不符 → 直接 no-op，不 patch 内存，不影响任务栏正常显示 |
 | 风险边界 | Win 累积更新改变目标函数 → hook 失效，但主程序的回收站与尺寸菜单完全不受影响 |
 
-> 备选：若 Phase 3b 的 hook 在 24H2 上稳定性不达标，则退回"依赖社区现成 mod + 主程序只做参数引导"的形态，工期与风险都更低。
+> **状态（2026-11-30）**：已在本机跑通——注入 `tbhook.dll` 后改 `Taskbar.View.dll` 的
+> `GetFrameSize` / `GetIconHeightInViewPixels` 返回值，任务栏 48 → 60/72/38 px 实测生效，
+> 卸载后自动恢复 48 px 且 explorer 不崩。剩余工作见 [PHASE3B.md](./PHASE3B.md) §10.4
+> （最主要一条：未知 Windows build 的 RVA 需要联网解析 PDB）。
 
 ---
 

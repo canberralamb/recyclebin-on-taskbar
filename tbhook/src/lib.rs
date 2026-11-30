@@ -9,6 +9,8 @@
 //! 本步只做只读探测：把树上元素的类型名 / 名称 / 高度打出来，
 //! 用来确认 TaskbarFrame 在哪一层，之后再接改高度的逻辑。
 
+mod hook;
+
 use std::ffi::OsStr;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
@@ -48,7 +50,7 @@ const SLOT_XAMLROOT_CONTENT: usize = 6; // IXamlRoot::get_Content
 const WM_BT_WALK: u32 = 0x8000 + 0x43;static ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 static DID_WALK: AtomicBool = AtomicBool::new(false);
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
@@ -60,7 +62,7 @@ fn log_path() -> PathBuf {
         .join("hook.log")
 }
 
-fn emit(line: &str) {
+pub(crate) fn emit(line: &str) {
     let path = log_path();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -203,6 +205,70 @@ const SYXAML: Flavor = Flavor {
     iid_vth: SY_IID_IVISUALTREE_STATICS,
     iid_fe: SY_IID_IFRAMEWORKELEMENT,
 };
+
+/// 按模块名（如 `Taskbar.View.dll`）找基址
+pub(crate) fn module_base_by_name(name: &str) -> Option<isize> {
+    unsafe { all_modules() }
+        .into_iter()
+        .find(|(p, _)| {
+            p.rsplit('\\')
+                .next()
+                .map(|f| f.eq_ignore_ascii_case(name))
+                .unwrap_or(false)
+        })
+        .map(|(_, b)| b)
+}
+
+/// 写 `HKCU\<subkey>` 下的 REG_DWORD
+pub(crate) fn set_reg_dword(subkey: &str, name: &str, value: u32) {
+    use windows::Win32::System::Registry::{
+        RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD,
+    };
+    let sub = wide(subkey);
+    let val = wide(name);
+    unsafe {
+        let _ = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            REG_DWORD.0,
+            Some(&value as *const u32 as *const core::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+}
+/// 读 `HKCU\<subkey>` 下的 REG_DWORD
+pub(crate) fn reg_dword(subkey: &str, name: &str) -> Option<u32> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+    let sub = wide(subkey);
+    let val = wide(name);
+    let mut data = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            PCWSTR(val.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut core::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    (rc.0 == 0).then_some(data)
+}
+/// 名字含 "xaml" 的模块（探测用）
+unsafe fn xaml_modules() -> Vec<(String, isize)> {
+    unsafe { all_modules() }
+        .into_iter()
+        .filter(|(p, _)| {
+            p.rsplit('\\')
+                .next()
+                .map(|f| f.to_ascii_lowercase().contains("xaml"))
+                .unwrap_or(false)
+        })
+        .collect()
+}
 
 /// 按完整路径子串找已加载的模块基址（同名 DLL 有多份，不能用 GetModuleHandleW）
 fn module_base(hint: &str) -> Option<isize> {
@@ -486,7 +552,7 @@ const PROBE_CLASSES: &[&str] = &[
 
 /// 列出本进程（explorer）里所有名字含 "xaml" 的模块及其基址。
 /// 同名模块可能有多份（CBS 包与 WindowsAppRuntime 各一份），必须按路径区分。
-unsafe fn xaml_modules() -> Vec<(String, isize)> {
+unsafe fn all_modules() -> Vec<(String, isize)> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W,
@@ -505,11 +571,8 @@ unsafe fn xaml_modules() -> Vec<(String, isize)> {
         let nul = |v: &[u16]| v.iter().position(|&c| c == 0).unwrap_or(v.len());
         if Module32FirstW(snap, &mut e).is_ok() {
             loop {
-                let name = String::from_utf16_lossy(&e.szModule[..nul(&e.szModule)]);
-                if name.to_ascii_lowercase().contains("xaml") {
-                    let path = String::from_utf16_lossy(&e.szExePath[..nul(&e.szExePath)]);
+                let path = String::from_utf16_lossy(&e.szExePath[..nul(&e.szExePath)]);
                     out.push((path, e.modBaseAddr as isize));
-                }
                 if Module32NextW(snap, &mut e).is_err() {
                     break;
                 }
@@ -692,7 +755,14 @@ fn probe() {
 unsafe extern "system" fn probe_thread(_p: *mut core::ffi::c_void) -> u32 {
     // 等 DllMain 返回后再干活
     std::thread::sleep(std::time::Duration::from_millis(30));
-    probe();
+    if reg_dword(hook::REG_SUBKEY, "Probe").unwrap_or(0) == 1 {
+        probe();
+        return 0;
+    }
+    if hook::install_from_config() {
+        hook::trigger_relayout();
+        hook::run_worker();
+    }
     0
 }
 
