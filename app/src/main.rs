@@ -5,10 +5,12 @@
 
 mod app;
 mod config;
+mod diagnostics;
 mod hook_ctl;
 mod platform;
 mod selftest;
 mod shell;
+mod symbols;
 mod tray;
 mod ui;
 mod util;
@@ -83,6 +85,10 @@ fn main() {
         selftest::run_menu_selftest();
         return;
     }
+    if args.iter().any(|a| a == "--selftest-tray-menu") {
+        let ok = selftest::run_tray_menu_selftest();
+        std::process::exit(if ok { 0 } else { 2 });
+    }
     if args.iter().any(|a| a == "--purge-test-items") {
         let n = selftest::purge_test_items();
         crate::logi!("已清理测试条目: {n}");
@@ -145,11 +151,37 @@ fn main() {
         let mut cfg = config::Config::load();
         cfg.taskbar_scale = scale;
         cfg.save();
-        match hook_ctl::set_scale(scale) {
+        match hook_ctl::set_scale(scale, true) {
             Ok(msg) => crate::logi!("taskbar-scale {pct}%: {msg}"),
             Err(e) => crate::loge!("taskbar-scale {pct}% 失败: {e}"),
         }
         return;
+    }
+
+    // Phase 4：让运行中的实例打开设置窗口 / 导出诊断（也方便脚本与自测）
+    for (flag, cmd_id) in [
+        ("--open-settings", app::ID_OPEN_SETTINGS),
+        ("--export-diagnostics", app::ID_EXPORT_DIAG),
+    ] {
+        if args.iter().any(|a| a == flag) {
+            let cls = w("BetterTaskbarMsg");
+            if let Ok(hwnd) = unsafe { FindWindowW(pcw(&cls), PCWSTR::null()) } {
+                if !hwnd.is_invalid() {
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(hwnd),
+                            app::RUN_COMMAND_MSG,
+                            WPARAM(cmd_id),
+                            LPARAM(0),
+                        )
+                    };
+                    crate::logi!("{flag}: 已转发给运行中的实例");
+                }
+            } else {
+                crate::logw!("{flag}: 没有运行中的实例");
+            }
+            return;
+        }
     }
 
     // 单实例：已有实例时，把命令转发给它

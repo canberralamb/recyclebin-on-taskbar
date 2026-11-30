@@ -173,18 +173,28 @@ fn with_threads_suspended<F: FnOnce()>(f: F) {
     }
 }
 
+/// 取任务栏所在显示器的 DPI。
+///
+/// 混合 DPI 的多显示器下，XAML 布局调用不提供"是哪块任务栏"的信息，
+/// 所以统一用主任务栏的 DPI；副屏 DPI 不同时如实记日志，便于用户反馈。
 fn taskbar_dpi() -> u32 {
     unsafe {
-        // 用任务栏窗口的 DPI，多显示器时也能对上当前那块
-        let cls = crate::wide("Shell_TrayWnd");
-        if let Ok(h) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+        let probe = |class: &str| -> Option<u32> {
+            let cls = crate::wide(class);
+            let h = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()).ok()?;
             let d = windows::Win32::UI::HiDpi::GetDpiForWindow(h);
-            if d != 0 {
-                return d;
+            (d != 0).then_some(d)
+        };
+        let primary = probe("Shell_TrayWnd").unwrap_or(96);
+        if let Some(secondary) = probe("Shell_SecondaryTrayWnd") {
+            if secondary != primary {
+                emit(&format!(
+                    "注意：副屏任务栏 DPI={secondary} 与主任务栏 {primary} 不同，尺寸按主任务栏换算"
+                ));
             }
         }
+        primary
     }
-    96
 }
 
 /// 从注册表读配置并安装 hook。返回是否装上了。

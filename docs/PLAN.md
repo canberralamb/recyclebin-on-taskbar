@@ -1,4 +1,4 @@
-﻿# better-taskbar 技术方案与实施路线
+# better-taskbar 技术方案与实施路线
 
 > 目标系统：Windows 11 24H2 (build 26100, 家庭中文版) · 目标定位：便携式托盘常驻小工具（非浏览器/编辑器插件）
 >
@@ -417,7 +417,7 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
    `ICoreWindow = 79b9d5f2-…` 穷举验证过），需要额外装 Windows SDK 才能继续，
    且每次 Windows 累积更新都可能失效。
 
-### Phase 3 · 尺寸调节（3a 部分完成，3b 待做）
+### Phase 3 · 尺寸调节（✅ 已完成：3a + 3b）
 - 3a（主程序内）：`TaskbarSi` 三档 + 自绘元素独立缩放。
   - ✅ **自绘元素缩放已完成**：托盘菜单「回收站图标缩放」0.8× / 1.0× / 1.2× / 1.5×，
     即时生效（改内存配置后 `relayout_all`，不需要重启）。实测 100 %→150 % 图标与叠加层同步放大。
@@ -426,18 +426,20 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
     Windows 11 移除了"小任务栏"选项，该注册表值不再被读取。
     处理：主程序仍保留该能力（Win10 上可用，用 `CurrentBuild < 22000` 判断），
     Win11 上菜单项置灰并如实标注「Windows 11 已移除该设置」，不假装能用。
-- 3b（自注入 hook，必做）：真实任务栏高度只能靠 hook。
-  **勘察已完成，见 [PHASE3B.md](./PHASE3B.md)**：已查明社区 mod 的 hook 点与做法、
-  并打通了"不用 Windows SDK 也能拿到 XAML IID 与 vtable 槽位"的路径
-  （`IFrameworkElement = FE08F13D-DC6A-5495-AD44-C2D8D21863B0`，`put_Height` = 槽 18）。
-  当前状态：载体已定（方案 B 主程序自注入，无需管理员）；技术路线已改为符号级 hook（见 PHASE3B §8）。
-  下一步：主程序侧下载 PDB + `pdb` crate 解析 RVA → 注入 DLL 侧装 inline hook。
+- 3b（自注入 hook，必做）：✅ **已完成**。
+  路线：符号级 inline hook —— 注入 `tbhook.dll`，改 `Taskbar.View.dll` 里
+  `GetFrameSize` / `GetIconHeightInViewPixels` 的返回值（`48 × dpi/96 × 倍率`）。
+  符号解析走 hybrid：内置偏移表 → 注册表缓存 → 联网下载 PDB 解析
+  （实测 42 MB / 11 秒）。实现细节与安全规则见 [PHASE3B.md](./PHASE3B.md) §10，
+  收尾与验证记录见 [PHASE4.md](./PHASE4.md)。
 
-**验收**：自绘元素缩放即时生效且不影响系统缩放（✅ 已验证）；三档切换生效（Win10）；
-mod 与 TTB 同开无异常；卸载 mod 后系统任务栏恢复原状且不残留。
+**验收**：自绘元素缩放即时生效且不影响系统缩放（✅）；任务栏倍率 0.8–1.5 连续生效（✅ 48→60/72/38 px）；
+退出程序后任务栏恢复原状且 explorer 无 DLL 残留（✅）；与 TTB 同开无异常（⚠️ 需用户端确认）。
 
-### Phase 4 · 打磨与发布（3–5 天）
-设置窗口（原生 Win32 对话框或轻量自绘）、中英双语、日志与诊断导出、开机自启（含延迟）、便携版打包、可选代码签名、README、24 h soak test（句柄/内存无增长）。
+### Phase 4 · 打磨与发布（✅ 本轮完成，见 [PHASE4.md](./PHASE4.md)）
+
+已交付：设置窗口（原生 Win32）、诊断导出、开机自启、便携版打包（`pack.ps1` → `dist/`）、README。
+未做（已明确留作后续）：中英双语、代码签名、完整 24 h soak test。
 
 **总工期预估**：约 4–5 周（含 3b）。
 

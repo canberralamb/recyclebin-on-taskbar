@@ -32,18 +32,29 @@ use crate::util::{reg_set_u32, reg_u32};
 
 pub const HOOK_KEY: &str = r"Software\BetterTaskbar\Hook";
 
-/// 某个 `Taskbar.View.dll` 版本对应的目标函数偏移
-#[derive(Clone, Copy)]
-struct Rvas {
-    frame: u32,
-    icon_ts: u32,
-    icon_d: u32,
+/// 调尺寸时可能出现的两类失败：需要联网取符号 / 其它错误
+#[derive(Debug)]
+pub enum ScaleError {
+    /// 当前 Windows build 没有内置偏移表，需要联网下载 PDB（值是版本号）
+    NeedDownload(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for ScaleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScaleError::NeedDownload(v) => {
+                write!(f, "当前 Windows build（Taskbar.View {v}）还没有内置偏移表")
+            }
+            ScaleError::Failed(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 /// 内置偏移表（本机实测 build，见 docs/PHASE3B.md §8）
-const BUILTIN: &[(&str, Rvas)] = &[(
+const BUILTIN: &[(&str, crate::symbols::TargetRvas)] = &[(
     "2124.16705.20.0",
-    Rvas {
+    crate::symbols::TargetRvas {
         frame: 0x74b90,
         icon_ts: 0x75a34,
         icon_d: 0x294618,
@@ -54,69 +65,47 @@ fn wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-/// 读 `Taskbar.View.dll` 的版本号（用于匹配偏移表 / 符号缓存）
-fn taskbar_view_version() -> Option<String> {
-    use windows::Win32::Storage::FileSystem::{
-        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
-    };
-    let path = wide(r"C:\Windows\SystemApps\MicrosoftWindows.Client.Core_cw5n1h2txyewy\Taskbar.View.dll");
-    unsafe {
-        let size = GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None);
-        if size == 0 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, size, buf.as_mut_ptr() as *mut _).ok()?;
-        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(
-            buf.as_ptr() as *const _,
-            PCWSTR(wide("\\").as_ptr()),
-            &mut info,
-            &mut len,
-        )
-        .as_bool()
-        {
-            return None;
-        }
-        let ffi = info as *const u32;
-        // VS_FIXEDFILEINFO: dwSignature, dwStrucVersion, dwFileVersionMS, dwFileVersionLS
-        let ms = *ffi.add(2);
-        let ls = *ffi.add(3);
-        Some(format!(
-            "{}.{}.{}.{}",
-            ms >> 16,
-            ms & 0xFFFF,
-            ls >> 16,
-            ls & 0xFFFF
-        ))
-    }
-}
-
-/// 解析目标函数 RVA。顺序：内置表 → 注册表缓存 → （预留）联网下载 PDB。
-fn resolve_rvas() -> Result<(String, Rvas), String> {
-    let ver = taskbar_view_version().ok_or("读不到 Taskbar.View.dll 版本号")?;
+/// 解析目标函数 RVA。顺序：内置表 → 注册表缓存 → 联网下载 PDB（需允许）。
+fn resolve_rvas(
+    allow_download: bool,
+    progress: &dyn Fn(&str),
+) -> Result<(String, crate::symbols::TargetRvas), ScaleError> {
+    let ver = crate::symbols::taskbar_view_version()
+        .ok_or_else(|| ScaleError::Failed("读不到 Taskbar.View.dll 版本号".into()))?;
     if let Some((_, r)) = BUILTIN.iter().find(|(v, _)| *v == ver) {
         return Ok((ver, *r));
     }
-    // 缓存：上次成功解析过的版本
-    if reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheFrame").is_some()
-        && crate::util::reg_string(HKEY_CURRENT_USER, HOOK_KEY, "CacheVersion").as_deref()
-            == Some(ver.as_str())
-    {
-        let r = Rvas {
-            frame: reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheFrame").unwrap_or(0),
-            icon_ts: reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheIconTs").unwrap_or(0),
-            icon_d: reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheIconD").unwrap_or(0),
-        };
-        if r.frame != 0 {
-            return Ok((ver, r));
+    let cached = (
+        crate::util::reg_string(HKEY_CURRENT_USER, HOOK_KEY, "CacheVersion"),
+        reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheFrame"),
+        reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheIconTs"),
+        reg_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheIconD"),
+    );
+    if let (Some(v), Some(frame), Some(icon_ts), Some(icon_d)) = cached {
+        if v == ver && frame != 0 {
+            return Ok((
+                ver,
+                crate::symbols::TargetRvas {
+                    frame,
+                    icon_ts,
+                    icon_d,
+                },
+            ));
         }
     }
-    Err(format!(
-        "当前 Taskbar.View.dll 版本 {ver} 还没有偏移表。\n\
-         自动下载符号（PDB）是下一步工作；在它完成前，请先手动反馈这个版本号。"
-    ))
+    if !allow_download {
+        return Err(ScaleError::NeedDownload(ver));
+    }
+    match crate::symbols::fetch_from_symbol_server(progress) {
+        Ok(rvas) => {
+            let _ = crate::util::reg_set_string(HKEY_CURRENT_USER, HOOK_KEY, "CacheVersion", &ver);
+            let _ = reg_set_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheFrame", rvas.frame);
+            let _ = reg_set_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheIconTs", rvas.icon_ts);
+            let _ = reg_set_u32(HKEY_CURRENT_USER, HOOK_KEY, "CacheIconD", rvas.icon_d);
+            Ok((ver, rvas))
+        }
+        Err(e) => Err(ScaleError::Failed(e)),
+    }
 }
 
 fn find_explorer_pid() -> Option<u32> {
@@ -246,15 +235,18 @@ fn unload_dll(pid: u32, base: usize) -> Result<(), String> {
 }
 
 /// 应用倍率（1.0 = 关掉 hook）。返回给用户看的一句话。
-pub fn set_scale(scale: f32) -> Result<String, String> {
+///
+/// 未知 Windows build 时会先返回 `ScaleError::NeedDownload`；
+/// 调用方确认后带 `allow_download = true` 再来一次。
+pub fn set_scale(scale: f32, allow_download: bool) -> Result<String, ScaleError> {
     let permille = (scale * 1000.0).round().clamp(500.0, 2000.0) as u32;
     if permille == 1000 {
-        disable()?;
+        disable().map_err(ScaleError::Failed)?;
         return Ok("任务栏尺寸已恢复系统默认".into());
     }
-    let pid = find_explorer_pid().ok_or("找不到 explorer.exe")?;
+    let pid = find_explorer_pid().ok_or_else(|| ScaleError::Failed("找不到 explorer.exe".into()))?;
 
-    let (ver, rvas) = resolve_rvas()?;
+    let (ver, rvas) = resolve_rvas(allow_download, &|msg| crate::logi!("{msg}"))?;
     let _ = reg_set_u32(HKEY_CURRENT_USER, HOOK_KEY, "RvaFrameSize", rvas.frame);
     let _ = reg_set_u32(HKEY_CURRENT_USER, HOOK_KEY, "RvaIconHeightTs", rvas.icon_ts);
     let _ = reg_set_u32(HKEY_CURRENT_USER, HOOK_KEY, "RvaIconHeightD", rvas.icon_d);
@@ -268,8 +260,9 @@ pub fn set_scale(scale: f32) -> Result<String, String> {
         return Ok(format!("任务栏尺寸 {scale:.2}x（已生效）"));
     }
 
-    let dll = hook_dll_path().ok_or("找不到 tbhook.dll（应与 better-taskbar.exe 同目录）")?;
-    inject_dll(pid, &dll)?;
+    let dll = hook_dll_path()
+        .ok_or_else(|| ScaleError::Failed("找不到 tbhook.dll（应与 better-taskbar.exe 同目录）".into()))?;
+    inject_dll(pid, &dll).map_err(ScaleError::Failed)?;
     crate::logi!("已注入 tbhook.dll（版本 {ver}，倍率 {scale:.2}x）");
     Ok(format!("任务栏尺寸 {scale:.2}x（已注入 explorer）"))
 }

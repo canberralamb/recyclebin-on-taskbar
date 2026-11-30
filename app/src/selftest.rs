@@ -1,4 +1,4 @@
-//! 内置自检：用真实的 CF_HDROP 数据对象驱动生产删除链路（Phase 1 验收用）
+﻿//! 内置自检：用真实的 CF_HDROP 数据对象驱动生产删除链路（Phase 1 验收用）
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::*;
@@ -8,6 +8,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{OleGetClipboard, CF_HDROP};
 use windows::Win32::UI::Shell::DROPFILES;
+
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::shell::{drop_target, recycle_state};
 use crate::util::{pcw, w};
@@ -214,4 +216,81 @@ pub fn run_drop_selftest() {
 
     let _ = pcw(&w(""));
     let _ = BOOL(0);
+}
+
+// ---------- 托盘菜单结构自检 ----------
+//
+// 用途：改菜单代码后跑 `better-taskbar.exe --selftest-tray-menu`，
+// 直接打印菜单树，避免"忘了加菜单项/加错分支"这类回归
+// （历史上就出现过：用户看到的菜单里没有尺寸相关项）。
+
+fn dump_menu(h: HMENU, depth: usize, out: &mut Vec<String>) {
+    let pad = "  ".repeat(depth);
+    let count = unsafe { GetMenuItemCount(Some(h)) };
+    for i in 0..count.max(0) {
+        let mut buf = [0u16; 256];
+        let n = unsafe { GetMenuStringW(h, i as u32, Some(&mut buf[..]), MF_BYPOSITION) };
+        let text = crate::util::from_wide(&buf[..n.max(0) as usize]);
+        let state = unsafe { GetMenuState(h, i as u32, MF_BYPOSITION) };
+        let flags = MENU_ITEM_FLAGS(state);
+        let mut marks = String::new();
+        if flags & MF_POPUP != MENU_ITEM_FLAGS(0) {
+            marks.push_str("[子菜单]");
+        }
+        if flags & MF_CHECKED != MENU_ITEM_FLAGS(0) {
+            marks.push_str("[已选]");
+        }
+        if flags & MF_GRAYED != MENU_ITEM_FLAGS(0) {
+            marks.push_str("[置灰]");
+        }
+        if flags & MF_SEPARATOR != MENU_ITEM_FLAGS(0) {
+            marks.push_str("[分隔线]");
+        }
+        if !text.is_empty() || !marks.is_empty() {
+            out.push(format!("{pad}{text} {marks}"));
+        }
+        if flags & MF_POPUP != MENU_ITEM_FLAGS(0) {
+            let sub = unsafe { GetSubMenu(h, i) };
+            if !sub.is_invalid() {
+                dump_menu(sub, depth + 1, out);
+            }
+        }
+    }
+}
+
+pub fn run_tray_menu_selftest() -> bool {
+    let cfg = crate::config::Config::load();
+    let Some(menu) = crate::app::build_tray_menu(
+        &cfg,
+        crate::platform::startup::is_enabled(),
+        crate::hook_ctl::is_active(),
+    ) else {
+        crate::loge!("FAIL: build_tray_menu 返回 None");
+        return false;
+    };
+    let mut out = Vec::new();
+    dump_menu(menu, 0, &mut out);
+    unsafe {
+        let _ = DestroyMenu(menu);
+    }
+    crate::logi!("=== 自检：托盘菜单结构 ===");
+    for line in &out {
+        crate::logi!("  {line}");
+    }
+    let all = out.join("\n");
+    let checks = [
+        ("显示回收站图标", "功能1 开关"),
+        ("任务栏对齐守护", "对齐守护"),
+        ("任务栏尺寸", "Phase 3b 任务栏尺寸"),
+        ("回收站图标缩放", "Phase 3 图标缩放"),
+        ("打开回收站", "常用命令"),
+    ];
+    let mut ok = true;
+    for (needle, what) in checks {
+        let found = all.contains(needle);
+        crate::logi!("  {} {what}（{needle}）", if found { "OK  " } else { "MISS" });
+        ok &= found;
+    }
+    crate::logi!("自检结论: {}", if ok { "PASS" } else { "FAIL" });
+    ok
 }
