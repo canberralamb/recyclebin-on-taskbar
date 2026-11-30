@@ -13,7 +13,8 @@
 | 注入 explorer | ✅ 早前已验证：无需管理员，可注入、可卸载、无残留 |
 | 拿到 XAML 接口的 IID 与 vtable 槽位 | ✅ **本轮解决**（见 §3），不需要 Windows SDK |
 | 在本机验证 mod 形态 | ❌ **阻塞**：本机无管理员权限，Windhawk 装不了（它要装服务） |
-| 自研 hook（不依赖 Windhawk） | 🟡 技术上可行且可在本机验证，但要为 26100 重新做特征码逆向 |
+| 只用公开 WinRT API 走 XAML 树 | ❌ **已排除**（见 §7）：任务栏是 XAML 岛，没有 `Window`，公开 API 拿不到根元素 |
+| 符号级 hook（自研，不依赖 Windhawk） | ✅ **可行性已验证**（见 §8）：能从公开符号服务器解析到目标函数 RVA |
 
 所以现在的选择不是"能不能做"，而是"用哪种载体 + 谁来提供提权环境"。
 
@@ -131,3 +132,67 @@ Expand-Archive "$dir\cppwinrt.nupkg" "$dir\pkg" -Force
     -input 'C:\Windows\System32\WinMetadata' -output "$dir\gen2"
 Select-String "$dir\gen2\winrt\impl\Microsoft.UI.Xaml.0.h" 'guid_v<winrt::Microsoft::UI::Xaml::IFrameworkElement>'
 ```
+
+---
+
+## 7. 实测：公开 WinRT API 走不到任务栏的 XAML 树（结论：此路不通）
+
+`tbhook`（本轮新增的 cdylib，见 §9）注入 explorer 后，在任务栏窗口线程上做了这些实测：
+
+| 尝试 | 结果 |
+|---|---|
+| `GetModuleHandleW("Microsoft.UI.Xaml.dll")` + `DllGetActivationFactory` | ❌ 全部 `CLASS_E_CLASSNOTAVAILABLE`。explorer 里**同时加载着两份**同名 DLL，`GetModuleHandleW` 拿到的是 `Microsoft.UI.Xaml.CBS_*` 那一份 |
+| 按**完整路径**匹配到 `Microsoft.WindowsAppRuntime.CBS_*\Microsoft.UI.Xaml.dll` | ✅ 这份才是真身：`Window` / `Application` / `VisualTreeHelper` / `DesktopWindowXamlSource` / `FocusManager` / `Frame` 全部可激活 |
+| WinUI3 `Window.Current` | ⚠️ `S_OK` 但**返回 null**——任务栏是 XAML **岛**（`WinUICohabitation` 宿主），没有 `Window` 对象 |
+| SystemXaml `Window.Current` → `Content` | ⚠️ `Current` 非 null，`Content` 为 null |
+| `FocusManager.GetFocusedElement()`（无参） | 在 `Shell_TrayWnd` 的线程：`0x8001010E RPC_E_WRONG_THREAD`；在注册过 WASDK 的线程（`Worker Window`）：`S_OK` 但**没有焦点元素** |
+| `FocusManager.FindFirstFocusableElement(null)` | 💥 直接崩 explorer（已从代码中移除，勿再试） |
+| `Application` / `XamlRoot` 侧 | `XamlRoot` 只能**从元素取**，没有反查 Static；`ContentIsland.FindAllForCurrentThread` 所在的 `Microsoft.UI.Content.dll` 根本没加载 |
+
+结论：任务栏的 XAML 根元素**没有公开入口**（WinUI3 也没有 `XamlIsland`/`FromIsland` 这类 API），
+社区 mod 之所以能改，是因为它 **hook 了函数、从 `this` 拿到了对象**——顺序是"先 hook，再拿对象"，
+而不是"先拿对象，再改属性"。所以自研也必须走 hook。
+
+---
+
+## 8. 改用符号级 hook：可行性已在本机验证
+
+关键顾虑是"要不要为 26100 做特征码逆向"。**不需要**——有更好的路：
+
+1. Microsoft 的公开符号服务器对系统组件开放。实测 `Taskbar.View.dll` 的 PDB 可直接下载：
+   `https://msdl.microsoft.com/download/symbols/Taskbar.View.pdb/<GUID+Age>/Taskbar.View.pdb` → HTTP 200，44 MB。
+2. 本机**没有** `symsrv.dll`（dbghelp 自己下不了符号），所以不用 dbghelp，
+   改用纯 Rust 的 [`pdb`](https://crates.io/crates/pdb) crate 解析 PDB 的 public symbol 表。
+3. 实测可行：从本机 26100 的 `Taskbar.View.pdb` 里解析出 150 226 个符号，目标函数都在：
+
+| 符号（mangled） | RVA（本机 build） | 意义 |
+|---|---|---|
+| `?GetFrameSize@TaskbarConfiguration@…@SANW4TaskbarSize@…` | `0x74b90` | 静态，`double GetFrameSize(TaskbarSize)`——任务栏帧高度 |
+| `?GetIconHeightInViewPixels@TaskbarConfiguration@…@SANW4TaskbarSize@…` | `0x75a34` | 图标高度（按尺寸枚举） |
+| `?GetIconHeightInViewPixels@TaskbarConfiguration@…@SANN@Z` | `0x294618` | 图标高度（按 double 缩放） |
+| `?MeasureOverride@?$produce@UTaskbarFrame@…` | `0x48e80` | `TaskbarFrame` 的虚 `MeasureOverride`（vtable 入口） |
+| `__real@4048000000000000` | 见 PDB | 常量 `48.0`（原生任务栏高度） |
+
+> 符号名是 **mangled** 的（`?GetFrameSize@…`），所以早前对 PDB 做 ASCII 全文搜
+> `TaskbarFrame::put_Height` 搜不到是正常的，别被误导。
+
+由此确定的实施路线（下一步）：
+
+1. **主程序（宿主进程）负责符号解析**：按 `Taskbar.View.dll` 的版本号（PE 版本资源 + PDB 签名）
+   查缓存 → 缺则下载 PDB → `pdb` crate 解析出目标符号 RVA → 写进配置。这样注入的 DLL 里
+   不需要 HTTP / PDB 代码，保持轻量。
+2. **注入的 DLL 只做 hook**：拿到"模块基址 + RVA"后在 explorer 里安装 hook，
+   改 `GetFrameSize` / `GetIconHeightInViewPixels` 的返回值即可实现连续尺寸。
+   因为要**改返回值**，需要带 trampoline 的 inline hook（`iced-x86` 重定位或自写），
+   不能用硬件断点（硬件断点只能改入参）。
+3. 生效策略：改完立刻调一次 `TaskbarConfiguration::UpdateFrameSize`（同 PDB 里可取到地址）
+   让 shell 重新布局，而不是等下一次设置变化。
+
+---
+
+## 9. `tbhook` / `tbinject`（本轮新增，研究用）
+
+- `tbhook`：`cdylib`，注入后**只读**探测（打印 XAML 模块/可激活类/线程归属），不改 explorer 状态。
+- `tbinject`：一次注入 + `--unload` 卸载（ToolHelp `modBaseAddr` 定位模块，已实测卸载成功）。
+- 这两个产物**不随产品发布**，仅用于 Phase 3b 验证；文档化在 §7 的结论就来自它们。
+

@@ -17,10 +17,10 @@
 | 核心手法 | **进程外叠加层（overlay layered window）**，不注入 explorer.exe、不改任务栏代码 |
 | 渲染 | CPU 渲染 32bpp DIB + `UpdateLayeredWindow`，**零显存占用**、仅动画期间有帧循环 |
 | 功能1 | 通过"叠加层"实现回收站图标（点击 / 拖放删除 / 空满图标 / 原生右键菜单 / 悬停态） |
-| 功能2 | 放大动画自绘实现；任务栏本体尺寸：v1 走 `TaskbarSi` 三档，**Phase 3b 用 Windhawk mod 实现连续任意尺寸（已确认实施）** |
+| 功能2 | 放大动画自绘实现；任务栏本体尺寸：v1 走 `TaskbarSi` 三档，**Phase 3b 由主程序自注入 DLL 做符号级 hook 实现连续任意尺寸（方案 B，已确认）** |
 | 与 TranslucentTB | 天然兼容（TTB 只改任务栏自身 backdrop，我们只画自己的窗口，互不触碰） |
 
-**一句话路线**：主程序用外挂窗口方案做出"零风险、零注入、Win 更新不易挂"的 v1；唯一做不到的需求（任务栏本体任意尺寸）在 Phase 3b 用**独立分发的 Windhawk mod** 补齐，两半互不依赖、可各自单独使用。
+**一句话路线**：主程序用外挂窗口方案做出"零风险、零注入、Win 更新不易挂"的 v1；唯一做不到的需求（任务栏本体任意尺寸）在 Phase 3b 用**主程序自注入的 hook** 补齐，两半互不依赖、可各自单独使用。
 
 ---
 
@@ -47,16 +47,16 @@
 
 ### 2.2 功能2：独立于显示缩放调节任务栏 / 元素大小
 
-| 子需求 | 纯外挂方案 | 注入方案（Phase 3b：Windhawk mod） |
+| 子需求 | 纯外挂方案 | 注入方案（Phase 3b：自注入 hook） |
 |---|---|---|
 | 自绘元素（回收站图标、放大后的图标）大小可任意调 | ✅ 完全自由 | ✅ |
 | 任务栏**本体高度**任意调 | ⚠️ 仅 `TaskbarSi` 三档（0 小/1 中/2 大），需重启 explorer | ✅ 连续值（0.8×–1.6×） |
 | 任务栏**原生图标**大小任意调 | ⚠️ 同上，三档 | ✅ 连续值 |
 | 与系统缩放解耦 | ⚠️ 仅三档内解耦 | ✅ |
 
-> 这是唯一无法用"零注入"方式在主程序里满足的需求，已确定按下面两步走（D2 结论：采用 Windhawk）：
+> 这是唯一无法用"零注入"方式在主程序里满足的需求，已确定按下面两步走（D2 结论：零注入 + 可选的注入 hook）：
 > - **Phase 3a（主程序内，必做）**：三档预设 + 自绘元素独立缩放。零风险、零维护成本。
-> - **Phase 3b（独立 Windhawk mod，必做）**：注入 explorer 实现连续值缩放（0.8×–1.6×），详见 §6.11。TranslucentTB 不注入 explorer，二者仍可共存；mod 与主程序独立分发，任一可单独使用。
+> - **Phase 3b（自注入 hook，必做）**：注入 explorer 实现连续值缩放（0.8×–1.6×），详见 §6.11。TranslucentTB 不注入 explorer，二者仍可共存；hook 由主程序自带，用户无需另装 Windhawk。
 
 ### 2.3 放大动画（macOS Dock 风格）
 
@@ -324,22 +324,30 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 - 全屏 / 自动隐藏：`SHQueryUserNotificationState()` == `QUNS_RUNNING_D3D_FULL_SCREEN` 或前台窗口覆盖屏幕 → 隐藏叠加层；任务栏收起 → 隐藏或贴边。
 - 崩溃兜底：`SetUnhandledExceptionFilter` 记 minidump 到 `%LOCALAPPDATA%\BetterTaskbar\`；退出前清理分层窗口与托盘图标（防"幽灵图标"）。
 - 主题：`RegNotify` 监听 `SystemUsesLightTheme` / `AccentColor`（影响悬停高亮）。
-- 安全：主程序不注入、不 hook、不需管理员 → 低 AV 误报；不联网（更新检查默认关闭）。注入只发生在 Phase 3b 的 Windhawk mod 中，且由 Windhawk 框架统一承担（见 §6.11）。
+- 安全：主程序不注入、不 hook、不需管理员 → 低 AV 误报；不联网（更新检查默认关闭）。注入只发生在 Phase 3b 的可选 hook 中，且由主程序自己注入、自己卸载（见 §6.11）。
 
-### 6.11 任务栏本体尺寸：Windhawk mod 设计（Phase 3b）
+### 6.11 任务栏本体尺寸：自研注入 hook（Phase 3b）
 
-已确认采用注入路线，但把注入隔离在一个**独立分发的 Windhawk mod** 里，主程序保持零注入。
+~~原计划做成独立分发的 Windhawk mod~~ → **已改为方案 B：主程序自注入 DLL**。
+原因：本机（也代表"便携 exe + 无需管理员"的发布前提）装不了 Windhawk——它需要安装服务并提权。
+注入能力本身已验证：非管理员可注入 explore、可卸载、无残留（见 [PHASE3B.md](./PHASE3B.md) §7）。
+
+技术路线也已修正：**不试图用公开 WinRT API 接管 XAML 树**（任务栏是 XAML 岛，
+没有 `Window`，`FocusManager` 也拿不到根元素，实测见 PHASE3B §7），
+改为**符号级 hook**——从 Microsoft 公开符号服务器取 `Taskbar.View.pdb`，
+用纯 Rust 的 `pdb` crate 解析出 `TaskbarConfiguration::GetFrameSize` /
+`GetIconHeightInViewPixels` 的 RVA，再在 explorer 里改返回值（可行性已实测，见 PHASE3B §8）。
 
 | 项 | 设计 |
 |---|---|
-| 形态 | 独立 mod 工程（Windhawk 的 C++ mod 模板），目标进程 `explorer.exe`，产出 `.wh.cpp` 源码 + 可选 `.dll` |
-| 职责 | 接管任务栏高度与图标尺寸的计算，读取配置后返回连续值（0.8×–1.6×），并保持图标清晰度（提高渲染分辨率） |
-| 参考实现 | 社区已有 *Taskbar height and icon size*（仅 Win11），Phase 3b 以其行为为基线做定向改造 |
-| 许可证 | **注意**：Windhawk 官方 mod 多为 GPL-3.0。若 fork 其代码，mod 必须延续 GPL-3.0；主程序可独立选 MIT/Apache-2.0，两者作为不同产物各自分发即可（互不静态链接） |
-| 与主程序交互 | 不直接 IPC：mod 写 `HKCU\Software\BetterTaskbar\Mod`（高度/图标倍数），主程序只**读**它用于显示当前状态；主程序的 `TaskbarWatcher` 通过几何校正自动跟随新的任务栏高度，无需额外联动 |
-| 与 TranslucentTB | 二者层次不同（TTB 改 backdrop，mod 改布局计算），预期共存；Phase 3b 验收必须实测"TTB 动态模式切换时 mod 是否被绕开" |
-| 失效策略 | 函数特征匹配失败 → 直接 no-op 并上报 Windhawk 日志，不抛异常、不影响任务栏正常显示 |
-| 风险边界 | Win 累积更新改变目标函数 → mod 失效，但主程序的回收站与放大动画完全不受影响 |
+| 形态 | 主程序内的 `tbhook`（cdylib）+ 注入器，目标进程 `explorer.exe`，产物随主程序一起发布 |
+| 职责 | 改 `GetFrameSize` / `GetIconHeightInViewPixels` 的返回值，实现连续尺寸（0.8×–1.6×） |
+| 参考实现 | 社区已有 *Taskbar height and icon size*（仅 Win11）作为**行为**基线；其代码 GPL-3.0，本项目**不复制其代码**，仅复用其公开的技术事实与符号名 |
+| 符号解析 | 主程序负责（HTTP 下 PDB + `pdb` 解析 + 按版本缓存 RVA），注入的 DLL 里没有网络/PDB 代码 |
+| 与主程序交互 | 不直接 IPC：配置写 `HKCU\Software\BetterTaskbar\Mod`（高度/图标倍数），DLL 读它；主程序的 `TaskbarWatcher` 通过几何校正自动跟随新高度 |
+| 与 TranslucentTB | 二者层次不同（TTB 改 backdrop，hook 改布局计算），预期共存；Phase 3b 验收必须实测"TTB 动态模式切换时 hook 是否被绕开" |
+| 失效策略 | 符号解析失败 / RVA 缓存与模块版本不符 → 直接 no-op，不 patch 内存，不影响任务栏正常显示 |
+| 风险边界 | Win 累积更新改变目标函数 → hook 失效，但主程序的回收站与尺寸菜单完全不受影响 |
 
 > 备选：若 Phase 3b 的 hook 在 24H2 上稳定性不达标，则退回"依赖社区现成 mod + 主程序只做参数引导"的形态，工期与风险都更低。
 
@@ -357,8 +365,8 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 | R6 | 与 StartAllBack / ExplorerPatcher 同用 | 任务栏几何异常 | 中 | 检测到即提示"不支持同时使用" |
 | R7 | 提权窗口拖放被 UIPI 拦截 | 场景受限 | — | 系统限制，文档说明 |
 | R8 | 用户切换到"靠左对齐" | 图标位置不再空白 | 高 | AlignGuard 拦截/提示 |
-| R9 | Windhawk mod 随 Win 更新失效 | 尺寸调节回退三档 | 中高 | mod 内 feature-match 失败即 no-op；主程序完全不受影响；退化路径已在 3a 实现 |
-| R10 | Windhawk 未安装 / 用户不愿装 | 无连续尺寸功能 | 中 | 3a 三档 + 自绘元素缩放独立可用；设置页给出安装引导而非强制 |
+| R9 | 注入 hook 随 Win 更新失效 | 尺寸调节回退三档 | 中高 | 符号/RVA 解析失败即 no-op，不 patch 内存；主程序完全不受影响；退化路径已在 3a 实现 |
+| R10 | 用户不愿开启注入 hook | 无连续尺寸功能 | 中 | hook 默认关闭、按需开启；3a 三档 + 自绘元素缩放独立可用 |
 | R11 | mod 采用 GPL 参考实现带来的许可约束 | 工程合规 | 低 | mod 与主程序完全独立分发，各自保留原许可证 |
 
 ---
@@ -415,12 +423,12 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
     Windows 11 移除了"小任务栏"选项，该注册表值不再被读取。
     处理：主程序仍保留该能力（Win10 上可用，用 `CurrentBuild < 22000` 判断），
     Win11 上菜单项置灰并如实标注「Windows 11 已移除该设置」，不假装能用。
-- 3b（Windhawk mod，必做）：真实任务栏高度只能靠 mod。
+- 3b（自注入 hook，必做）：真实任务栏高度只能靠 hook。
   **勘察已完成，见 [PHASE3B.md](./PHASE3B.md)**：已查明社区 mod 的 hook 点与做法、
   并打通了"不用 Windows SDK 也能拿到 XAML IID 与 vtable 槽位"的路径
   （`IFrameworkElement = FE08F13D-DC6A-5495-AD44-C2D8D21863B0`，`put_Height` = 槽 18）。
-  当前阻塞：本机无管理员权限 → Windhawk 装不了 → mod 形态无法验证。
-  待定载体（见 PHASE3B §4）：Windhawk mod / 主程序自注入 DLL / 引导用户装现成 mod。
+  当前状态：载体已定（方案 B 主程序自注入，无需管理员）；技术路线已改为符号级 hook（见 PHASE3B §8）。
+  下一步：主程序侧下载 PDB + `pdb` crate 解析 RVA → 注入 DLL 侧装 inline hook。
 
 **验收**：自绘元素缩放即时生效且不影响系统缩放（✅ 已验证）；三档切换生效（Win10）；
 mod 与 TTB 同开无异常；卸载 mod 后系统任务栏恢复原状且不残留。
@@ -437,7 +445,7 @@ mod 与 TTB 同开无异常；卸载 mod 后系统任务栏恢复原状且不残
 | # | 决策 | 结论 |
 |---|---|---|
 | D1 | 技术栈 | ✅ **Rust**（`windows` / `windows-sys`，无 UI 框架，单文件 exe） |
-| D2 | 任务栏本体尺寸 | ✅ **零注入为主 + Windhawk mod 补齐**：3a 在主程序内（三档 + 自绘元素缩放），3b 交付独立 mod 实现连续尺寸 |
+| D2 | 任务栏本体尺寸 | ✅ **零注入为主 + 可选注入 hook 补齐**：3a 在主程序内（三档 + 自绘元素缩放），3b 由主程序自注入 hook 实现连续尺寸 |
 | D3 | 放大动画形态 | ✅ **v1 向上生长**（不遮挡原图标、点击零转发），先完成可行性验证；v1.5 完全覆盖式留作后续 |
 | D4 | 多显示器范围 | ✅ **直接做全部任务栏**（不再只做主任务栏） |
 | D5 | 发布形态 | ✅ **便携 exe**（无安装包、无写注册表以外副作用） |

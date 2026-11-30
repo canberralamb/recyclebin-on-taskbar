@@ -1,0 +1,29 @@
+[package]
+name = "tbhook"
+version = "0.1.0"
+edition = "2021"
+description = "Phase 3b: reach and resize the taskbar XAML inside explorer"
+
+[lib]
+name = "tbhook"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "tbinject"
+path = "src/bin/tbinject.rs"
+
+[dependencies]
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_System_Com",
+  "Win32_System_Memory",
+  "Win32_System_Diagnostics_Debug",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_WinRT",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_Security",
+  "Win32_Storage_FileSystem",
+] }
