@@ -47,6 +47,10 @@ pub struct Config {
     pub icon_scale: f32,
     /// 触发警告后静默期（秒），避免反复弹气泡
     pub align_prompt_cooldown_secs: u32,
+    /// Dock 式放大动画
+    pub magnify_enabled: bool,
+    /// 放大倍数（百分比，140–200）
+    pub magnify_scale_percent: u32,
 }
 
 impl Default for Config {
@@ -56,6 +60,8 @@ impl Default for Config {
             align_guard: AlignGuard::Prompt,
             icon_scale: 1.0,
             align_prompt_cooldown_secs: 600,
+            magnify_enabled: true,
+            magnify_scale_percent: 160,
         }
     }
 }
@@ -75,7 +81,18 @@ impl Config {
         if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "AlignPromptCooldownSecs") {
             c.align_prompt_cooldown_secs = v.clamp(30, 86_400);
         }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "MagnifyEnabled") {
+            c.magnify_enabled = v != 0;
+        }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "MagnifyScalePercent") {
+            c.magnify_scale_percent = v.clamp(120, 200);
+        }
         c
+    }
+
+    /// 最大放大倍数（1.2 – 2.0）
+    pub fn magnify_max_scale(&self) -> f32 {
+        self.magnify_scale_percent as f32 / 100.0
     }
 
     pub fn save(&self) {
@@ -102,6 +119,18 @@ impl Config {
             CFG_KEY,
             "AlignPromptCooldownSecs",
             self.align_prompt_cooldown_secs,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
+            "MagnifyEnabled",
+            self.magnify_enabled as u32,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
+            "MagnifyScalePercent",
+            self.magnify_scale_percent,
         );
     }
 }

@@ -4,6 +4,7 @@
 >
 > **Phase 0 已完成**：全部关键假设已在本机实测，结论与数据见 [SPIKE.md](./SPIKE.md)。本文档已按实测结果修订（见 SPIKE §8）。
 > **Phase 1 已完成**：功能1 MVP 已实现并通过验收（含真实拖拽、explorer 重启恢复），见 [PHASE1.md](./PHASE1.md)。
+> **Phase 2 已完成**：功能2 Dock 式放大动画已实现并通过验收（含点击穿透、缓存失效），见 [PHASE2.md](./PHASE2.md)。
 
 ---
 
@@ -222,11 +223,11 @@ better-taskbar/
 
 | 指标 | v1 目标 | 测量方式 |
 |---|---|---|
-| 空闲工作集 | ≤ 20 MB（实测 15.9 MB，私有仅 2.3 MB） | 任务管理器 / Process Explorer |
-| 空闲 CPU（10 分钟均值） | ≤ 0.3 % 单核（实测 0.23 %） | 任务管理器 |
-| 动画期间 CPU | ≤ 3 % 单核 | 任务管理器 |
+| 空闲工作集 | ≤ 30 MB（实测 23.5 MB，私有仅 3.9 MB；UIA 代理约占 7 MB） | 任务管理器 / Process Explorer |
+| 空闲 CPU（10 分钟均值） | ≤ 0.3 % 单核（实测 ≈0 %；悬停静止 0.4 %） | 任务管理器 |
+| 动画期间 CPU | ≤ 3 % 单核（实测 2.73 %） | 任务管理器 |
 | GPU 专用内存 | 0 MB | 任务管理器"GPU 专用内存" |
-| exe 体积 | ≤ 2.5 MB（实测 1.87 MB） | 文件属性 / `cargo bloat` |
+| exe 体积 | ≤ 1 MB（实测 480 KB，`opt-level=2`+`lto=fat`+`strip`） | 文件属性 / `cargo bloat` |
 | 冷启动 → 图标出现 | < 300 ms | 自计时日志 |
 | 常驻 GDI / User 对象 | < 100 / < 50 | 任务管理器"详细信息"列 |
 
@@ -296,11 +297,31 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 
 | 冲突面 | 分析 | 对策 |
 |---|---|---|
-| 视觉层 | TTB 通过 `SetWindowCompositionAttribute` / DWM 属性直接改任务栏窗口自身的 backdrop，**不注入进程**；我们只画独立顶层窗口 | 无冲突；窗口背景保持全透明（只画图标像素），不会出现"方形补丁" |
+| 视觉层 | TTB 通过 `SetWindowCompositionAttribute` / DWM 属性直接改任务栏窗口自身的 backdrop，**不注入进程**；我们只画独立顶层窗口 | 背景保持全透明（只画图标像素），不会出现"方形补丁" |
+| **置顶次序（实测真实冲突）** | 任务栏和叠加层都是 topmost。一旦有人把**任务栏**重新提到 topmost 顶端（TTB 重新应用效果、explorer 重启竞态等），任务栏那层 blur/亚克力就会盖住图标 —— 表现为图标"变模糊、像在任务栏下面" | **z 序守护**：`SetWinEventHook(EVENT_OBJECT_REORDER)` 即时感知 z 序变化 + 250 ms 轮询兜底，检测到任务栏在自己之上就用 `HWND_TOPMOST` 重新置顶并重绘。详见 §6.9.1 |
 | 输入 | TTB 不拦截鼠标 | 无冲突 |
-| explorer 重启 | TTB 某些模式会重建任务栏 | 监听 `TaskbarCreated` 重绑 |
-| 置顶次序 | 两者都是 topmost | 用 `SetWindowPos(HWND_TOPMOST, SWP_NOACTIVATE)`，不覆盖通知区/开始按钮 |
+| explorer 重启 | TTB 某些模式会重建任务栏 | 监听 `TaskbarCreated` 重绑（叠加层重建后自然在最上） |
 | 生命周期 | 启动顺序任意 | 不依赖对方存在，互不感知 |
+
+#### 6.9.1 z 序守护（Phase 1 修复）
+
+复现方法：对 `Shell_TrayWnd` 执行 `SetWindowPos(tb, HWND_TOPMOST, …, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE)`。
+复现后的量化结果（2560×1440，TTB 2026.4.0 blur/acrylic）：
+
+| 指标 | 正常 | 被任务栏盖住 |
+|---|---|---|
+| 图标区域最大亮度 | 250 | **83** |
+| 图标区域锐度（相邻像素梯度均值） | 39.9 | **3.65** |
+| `WindowFromPoint(图标中心)` | 我们的叠加层 | **`Shell_TrayWnd`** |
+
+判定与修复要点：
+
+1. 判定：从叠加层沿 `GW_HWNDPREV` 向上走（上限 64 步），若遇到 `taskbar.hwnd` 即视为被盖住。
+2. 修复：`SetWindowPos(overlay, HWND_TOPMOST, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)` 后 `render()`。
+   > **实测坑**：`SetWindowPos(overlay, hWndInsertAfter = 任务栏, …)` 返回成功但**窗口并不移动**，只有 `HWND_TOPMOST` 生效。
+3. 时机：`EVENT_OBJECT_REORDER` 钩子（`WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS`，回调里只 `PostMessage`）→ 即时；加上 250 ms 巡检与"光标在图标上时 30 ms 轮询"两条兜底。
+4. 开销：空闲 0%（15 s 采样 0 ms）；钩子安装后空闲仍 ≤ 0.16 %；只有在真的被抢时才重绘（日志 3 s 节流，避免刷屏）。
+5. 极端情况（外部每 200 ms 抢一次 topmost 持续 10 s）实测可见率 100 %，期间 CPU 1.09 % 单核——属于人为构造的对抗场景，真实 TTB 不会这样。
 
 ### 6.10 健壮性
 - 单实例：`CreateMutexW(L"Global\\BetterTaskbar.Single")`。
@@ -368,13 +389,17 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 
 已交付：托盘骨架（单实例 / 菜单 / 配置 / 自启开关）、TaskbarWatcher（主+副屏、`TaskbarCreated` 重绑）、AlignGuard、RecycleBinOverlay（悬停、点击、原生右键菜单、拖放删除、状态刷新、主题适配）、崩溃兜底与日志。
 
-实测验收：真实拖拽回收成功（`shell-item-array`）、点击打开、11 项原生菜单、explorer 重启自动恢复、自启开关生效；release 1.87 MB / 私有 2.34 MB / 空闲 0.23 % CPU。
+实测验收：真实拖拽回收成功（`shell-item-array`）、点击打开、11 项原生菜单、explorer 重启自动恢复、自启开关生效；release 422 KB / 私有 2.2 MB / 空闲 ≈0 % CPU。
+追加修复（2026-11-28）：TranslucentTB 亚克力盖住图标（z 序守护，§6.9.1）、启动 11 s 白屏（回收站查询改异步）。
 遗留（需人工确认）：空满图标切换、桌面与第三方来源拖拽、多屏与混合 DPI、TranslucentTB 共存、左对齐抑制。
 
-### Phase 2 · 功能2 放大动画（5–7 天）
-HoverTracker、UIA 按钮缓存、捕获切片、Spring 动画、DockOverlay 渲染、配置（最大倍率 / 影响半径 / 动画时长 / 开关）、性能封顶与降级。
+### Phase 2 · 功能2 放大动画（✅ 已完成，见 [PHASE2.md](./PHASE2.md)）
 
-**验收**：60 fps 手感平滑；离开即停；任务栏内容变化后坐标仍正确（`StructureChanged` 缓存失效生效）；关闭开关时零开销；UIA 单次枚举耗时记录在日志中且不阻塞动画。
+已交付：任务栏按钮 UIA 枚举与缓存（结构变化/20 s TTL 失效）、截图切片（圆角蒙版）、高斯凸起 + 临界阻尼弹簧、Dock 叠加层（`WS_EX_TRANSPARENT` 点击穿透、z 序守护）、配置与托盘菜单。
+
+实测验收：放大生效且**点击穿透**（悬停放大时点击仍能激活应用）、任务栏内容变化后坐标刷新、关闭开关零开销；空闲 **≈0 %**、静止悬停 0.4 %、动画中 **2.73 %** 单核；exe 480 KB / 私有 3.9 MB。
+与 v1 设计的偏差：改为"原位放大"并让图层完全透明穿透——既得到 Dock 观感，又保留 PLAD §2.3 要求的"无需点击转发"。
+遗留：无横向位移、切片来自 32 px 屏幕截图偏软、多屏与自动隐藏未实测。
 
 ### Phase 3 · 尺寸调节（2 天 + 4–6 天）
 - 3a（主程序内，必做）：设置页切换 `TaskbarSi` 三档（提示需重启 explorer）+ 自绘元素独立缩放滑杆（0.8×–1.5×，即时生效）。

@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use windows::core::{implement, Interface, Ref, Result, PSTR};
+use windows::core::{implement, Ref, Result, PSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Ole::*;

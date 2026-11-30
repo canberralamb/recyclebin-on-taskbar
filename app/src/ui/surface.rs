@@ -16,6 +16,7 @@ pub struct Surface {
 }
 
 /// 直通 alpha 的图标像素（DrawIconEx 结果）
+#[derive(Clone)]
 pub struct IconImage {
     pub w: i32,
     pub h: i32,
@@ -146,10 +147,10 @@ impl Surface {
                 if a == 0 {
                     continue;
                 }
-                // 直通 alpha → 预乘
-                let sr = (src[0] as u32 * a / 255) as u8;
+                // 直通 alpha → 预乘 BGRA（注意 src 顺序是 B,G,R,A）
+                let sb = (src[0] as u32 * a / 255) as u8;
                 let sg = (src[1] as u32 * a / 255) as u8;
-                let sb = (src[2] as u32 * a / 255) as u8;
+                let sr = (src[2] as u32 * a / 255) as u8;
 
                 let i = ((y + row) * self.w + (x + col)) * 4;
                 if i < 0 || i as usize + 4 > self.pixels.len() {

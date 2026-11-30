@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bt-hook"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "bt-spike"
 version = "0.1.0"
 dependencies = [
@@ -161,4 +169,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
+]
+
+[[package]]
+name = "xamlprobe"
+version = "0.1.0"
+dependencies = [
+ "windows",
+ "windows-core",
 ]

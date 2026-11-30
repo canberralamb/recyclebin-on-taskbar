@@ -3,12 +3,14 @@
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
 
+mod anim;
 mod app;
 mod config;
 mod platform;
 mod selftest;
 mod shell;
 mod tray;
+mod uia;
 mod ui;
 mod util;
 
@@ -23,7 +25,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::util::{current_exe_string, data_dir, pcw, w};
-use windows::core::{BOOL, PCWSTR};
+use windows::core::PCWSTR;
 
 const MUTEX_NAME: &str = "BetterTaskbar.SingleInstance";
 

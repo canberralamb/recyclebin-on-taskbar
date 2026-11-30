@@ -4,7 +4,6 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use windows::core::{Result, PCWSTR};
-use windows::Win32::Foundation::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 

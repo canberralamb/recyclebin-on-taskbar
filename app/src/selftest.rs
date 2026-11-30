@@ -100,7 +100,6 @@ fn purge_pairs() -> usize {
 }
 
 pub fn run_menu_selftest() {
-    use windows::Win32::UI::Shell::*;
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     crate::logi!("=== 自检：原生右键菜单 ===");
@@ -162,7 +161,7 @@ pub fn run_drop_selftest() {
     let path = file.display().to_string();
     crate::logi!("测试文件: {path}");
 
-    let before = recycle_state::item_count();
+    let before = recycle_state::item_count().unwrap_or(-1);
     crate::logi!("回收站条目（前）: {before}");
 
     if !set_hdrop_clipboard(&path) {
@@ -177,10 +176,10 @@ pub fn run_drop_selftest() {
 
     let result = unsafe { drop_target::recycle_data_object(&data) };
     let gone = !file.exists();
-    let after = recycle_state::item_count();
+    let after = recycle_state::item_count().unwrap_or(-1);
 
     let purged = purge_pairs();
-    let final_count = recycle_state::item_count();
+    let final_count = recycle_state::item_count().unwrap_or(-1);
 
     match result {
         Ok(via) => crate::logi!("recycle_data_object 成功 via {via}"),

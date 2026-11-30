@@ -9,7 +9,6 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop, IDropTarget};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
-
 use crate::config::Config;
 use crate::platform::taskbar::{self, TaskbarInfo};
 use crate::shell::context_menu;
@@ -50,6 +49,7 @@ pub struct Overlay {
     key_right: bool,
     menu_open: bool,
     last_drop: Option<std::time::Instant>,
+    last_topmost_fix: Option<std::time::Instant>,
 }
 
 thread_local! {
@@ -72,10 +72,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             // 光标进入时 Windows 必发 WM_SETCURSOR，用它即时点亮悬停态
             ov.update_hover_from_cursor();
             DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_MOUSELEAVE => {
-            ov.update_hover_from_cursor();
-            LRESULT(0)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
             // 点击统一由 poll_input 处理（本机实测按钮消息不投递到叠加层），
@@ -155,7 +151,11 @@ fn ensure_class() -> Result<()> {
 }
 
 impl Overlay {
-    pub fn create(taskbar: TaskbarInfo, cfg: Rc<RefCell<Config>>) -> Result<Box<Overlay>> {
+    pub fn create(
+        taskbar: TaskbarInfo,
+        cfg: Rc<RefCell<Config>>,
+        bin_empty: bool,
+    ) -> Result<Box<Overlay>> {
         ensure_class()?;
         unsafe {
             let hinst = GetModuleHandleW(PCWSTR::null())?;
@@ -182,7 +182,7 @@ impl Overlay {
                 theme: Theme::load(),
                 surface: None,
                 icons: None,
-                bin_empty: recycle_state::is_empty(),
+                bin_empty,
                 hover: false,
                 drop_hover: false,
                 pressed: false,
@@ -195,13 +195,14 @@ impl Overlay {
                 key_right: false,
                 menu_open: false,
                 last_drop: None,
+                last_topmost_fix: None,
             });
 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *ov as *mut Overlay as isize);
 
             // 拖放目标
             let sink_hwnd = hwnd;
-            let sink: crate::shell::drop_target::DropSink = Rc::new(move |ev: DropEvent| unsafe {
+            let sink: crate::shell::drop_target::DropSink = Rc::new(move |ev: DropEvent| {
                 match ev {
                     DropEvent::Enter { ok } => {
                         let _ = PostMessageW(
@@ -279,6 +280,14 @@ impl Overlay {
         }
     }
 
+    /// 外部（异步查询结果）更新空/满状态
+    pub fn set_bin_empty(&mut self, empty: bool) {
+        if empty != self.bin_empty {
+            self.bin_empty = empty;
+            self.render();
+        }
+    }
+
     /// 轮询输入：悬停、左键点击、右键菜单（窗口按钮消息在本机不投递，故统一走这里）
     pub fn poll_input(&mut self) {
         if !self.shown {
@@ -291,6 +300,9 @@ impl Overlay {
             }
             return;
         }
+
+        // 光标就在图标上时高频检查一次 z 序，尽量减少"被遮住"的可感知时长
+        self.ensure_on_top();
 
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
@@ -353,6 +365,64 @@ impl Overlay {
 
         self.key_left = left;
         self.key_right = right;
+    }
+
+    /// 任务栏是否位于本叠加层之上（此时它的 blur/亚克力会把图标盖成"模糊的一团"）
+    fn taskbar_is_above(&self) -> bool {
+        if self.taskbar.hwnd.is_invalid() {
+            return false;
+        }
+        let mut cur = self.hwnd;
+        for _ in 0..64 {
+            let Ok(prev) = (unsafe { GetWindow(cur, GW_HWNDPREV) }) else {
+                return false;
+            };
+            if prev.is_invalid() {
+                return false;
+            }
+            if prev == self.taskbar.hwnd {
+                return true;
+            }
+            cur = prev;
+        }
+        false
+    }
+
+    /// 若任务栏跑到我们上面（TranslucentTB / explorer 会把它重新提到 topmost 顶端），
+    /// 重新置顶并重绘。返回是否做了修复。
+    ///
+    /// 注意：实测 `SetWindowPos(hwnd, hWndInsertAfter=任务栏)` 无效（返回成功但不移动），
+    /// 只有 `HWND_TOPMOST` 生效。
+    pub fn ensure_on_top(&mut self) -> bool {
+        if !self.shown || !self.taskbar_is_above() {
+            return false;
+        }
+        unsafe {
+            if let Err(e) = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            ) {
+                crate::logw!("叠加层重新置顶失败: {e:?}");
+                return false;
+            }
+        }
+        // 限制日志频率，避免与外部程序反复抢 z 序时刷屏
+        let now = std::time::Instant::now();
+        let quiet = self
+            .last_topmost_fix
+            .map(|t| t.elapsed() > std::time::Duration::from_secs(3))
+            .unwrap_or(true);
+        if quiet {
+            crate::logi!("任务栏曾被提到上层，已重新置顶叠加层");
+        }
+        self.last_topmost_fix = Some(now);
+        self.render();
+        true
     }
 
     /// 按当前光标位置更新悬停态（WM_SETCURSOR 与主循环轮询共用）

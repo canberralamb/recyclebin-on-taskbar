@@ -8,24 +8,33 @@ use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, Result, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{SHChangeNotifyDeregister, SHChangeNotifyRegister, SHChangeNotifyEntry, SHCNE_UPDATEDIR, SHCNE_UPDATEITEM, SHCNRF_ShellLevel};
+use windows::Win32::UI::Shell::{
+    SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCNE_UPDATEDIR,
+    SHCNE_UPDATEITEM, SHCNRF_ShellLevel,
+};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, AlignGuard, Config};
 use crate::platform::{startup, taskbar};
 use crate::shell::{ops, recycle_state};
 use crate::tray::Tray;
-use crate::ui::recycle_overlay::{Overlay, WM_BIN_CHANGED, WM_RELAYOUT};
-use crate::ui::theme::Theme;
+use crate::ui::dock::Dock;
+use crate::ui::recycle_overlay::{Overlay, WM_RELAYOUT};
 use crate::util::{data_dir, pcw, w};
 
 pub const TRAY_MSG: u32 = WM_APP + 1;
 pub const SHOW_MENU_MSG: u32 = WM_APP + 2;
+pub const BIN_RESULT_MSG: u32 = WM_APP + 3;
+/// z 序发生变化的通知（来自 SetWinEventHook 回调，跨线程投递）
+pub const ZORDER_MSG: u32 = WM_APP + 4;
 const SHCN_MSG: u32 = WM_APP + 10;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 250;
 const INPUT_TIMER_ID: usize = 2;
 const INPUT_TIMER_MS: u32 = 30;
+const DOCK_TIMER_ID: usize = 3;
+const DOCK_TIMER_MS: u32 = 16; // ~60 fps
 const FULL_SCAN_EVERY: u32 = 40; // 40 × 250ms = 10s（explorer 重启由 TaskbarCreated 兜底）
 
 const ID_SHOW_BIN: usize = 100;
@@ -34,6 +43,11 @@ const ID_ALIGN_OFF: usize = 110;
 const ID_ALIGN_PROMPT: usize = 111;
 const ID_ALIGN_AUTO: usize = 112;
 const ID_APPLY_CENTER: usize = 113;
+const ID_MAGNIFY_TOGGLE: usize = 140;
+const ID_MAGNIFY_140: usize = 141;
+const ID_MAGNIFY_160: usize = 142;
+const ID_MAGNIFY_180: usize = 143;
+const ID_MAGNIFY_200: usize = 144;
 const ID_OPEN_BIN: usize = 120;
 const ID_RESTART_EXPLORER: usize = 121;
 const ID_OPEN_LOG: usize = 122;
@@ -43,6 +57,8 @@ const ID_EXIT: usize = 199;
 pub struct App {
     cfg: Rc<RefCell<Config>>,
     overlays: HashMap<isize, Box<Overlay>>,
+    docks: HashMap<isize, Box<Dock>>,
+    dock_timer_on: bool,
     tray: Option<Tray>,
     bin_empty: bool,
     last_align_warn: Option<Instant>,
@@ -51,6 +67,8 @@ pub struct App {
     tick: u32,
     left_aligned: bool,
     input_timer_on: bool,
+    bin_query_in_flight: bool,
+    zorder_hook: HWINEVENTHOOK,
 }
 
 fn menu_add(hmenu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
@@ -65,14 +83,18 @@ impl App {
         Self {
             cfg,
             overlays: HashMap::new(),
+            docks: HashMap::new(),
+            dock_timer_on: false,
             tray: None,
-            bin_empty: recycle_state::is_empty(),
+            bin_empty: false,
             last_align_warn: None,
             taskbar_msg: 0,
             notify_reg: 0,
             tick: 0,
             left_aligned: config::is_taskbar_left_aligned(),
             input_timer_on: false,
+            bin_query_in_flight: false,
+            zorder_hook: HWINEVENTHOOK(std::ptr::null_mut()),
         }
     }
 
@@ -131,6 +153,16 @@ impl App {
                 self.overlays.remove(&k);
             }
 
+            let stale_docks: Vec<isize> = self
+                .docks
+                .keys()
+                .copied()
+                .filter(|k| !live.contains(k))
+                .collect();
+            for k in stale_docks {
+                self.docks.remove(&k);
+            }
+
             for info in infos {
                 let key = info.hwnd.0 as isize;
                 match self.overlays.get_mut(&key) {
@@ -140,7 +172,7 @@ impl App {
                             ov.layout();
                         }
                     }
-                    None => match Overlay::create(info, self.cfg.clone()) {
+                    None => match Overlay::create(info, self.cfg.clone(), self.bin_empty) {
                         Ok(mut ov) => {
                             ov.set_suppressed(self.left_aligned);
                             self.overlays.insert(key, ov);
@@ -149,11 +181,28 @@ impl App {
                         Err(e) => crate::logw!("创建叠加层失败: {e:?}"),
                     },
                 }
+
+                match self.docks.get_mut(&key) {
+                    Some(dock) => dock.refresh_geometry(info),
+                    None => match Dock::create(info, self.cfg.clone()) {
+                        Ok(mut dock) => {
+                            dock.set_suppressed(info.hidden);
+                            dock.prime();
+                            self.docks.insert(key, dock);
+                        }
+                        Err(e) => crate::logw!("创建 Dock 叠加层失败: {e:?}"),
+                    },
+                }
             }
         } else {
             for ov in self.overlays.values_mut() {
                 ov.refresh_geometry();
                 ov.update_hover_from_cursor();
+                ov.ensure_on_top();
+            }
+            for d in self.docks.values_mut() {
+                d.refresh_live();
+                d.ensure_on_top();
             }
         }
     }
@@ -166,25 +215,84 @@ impl App {
         for ov in self.overlays.values_mut() {
             ov.set_suppressed(suppressed);
         }
+        for d in self.docks.values_mut() {
+            d.set_suppressed(suppressed);
+        }
         crate::logi!("叠加层抑制: {suppressed}（任务栏靠左对齐）");
     }
 
-    fn refresh_bin(&mut self) {
-        let empty = recycle_state::is_empty();
-        if empty != self.bin_empty {
-            self.bin_empty = empty;
-            for ov in self.overlays.values_mut() {
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(ov.hwnd),
-                        WM_BIN_CHANGED,
-                        WPARAM(empty as usize),
-                        LPARAM(0),
-                    );
-                }
-            }
-            crate::logi!("回收站状态变化: empty={empty}");
+    /// Dock 帧计时器：光标靠近任务栏时启动（停止由 step_docks 在收敛后决定）
+    fn update_dock_timer(&mut self, hwnd: HWND) {
+        if self.docks.is_empty() || self.dock_timer_on || !self.cfg.borrow().magnify_enabled {
+            return;
         }
+        if self.cursor_near_taskbar() {
+            unsafe {
+                SetTimer(Some(hwnd), DOCK_TIMER_ID, DOCK_TIMER_MS, None);
+            }
+            self.dock_timer_on = true;
+        }
+    }
+
+    /// 推进所有 Dock；光标离开且动画收敛后关闭帧计时器
+    fn step_docks(&mut self, hwnd: HWND) {
+        let mut any_running = false;
+        for d in self.docks.values_mut() {
+            if d.step() {
+                any_running = true;
+            }
+        }
+        if !any_running && !self.cursor_near_taskbar() && self.dock_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), DOCK_TIMER_ID);
+            }
+            self.dock_timer_on = false;
+        }
+    }
+
+    /// 后台查询回收站状态再回投结果。
+    ///
+    /// `SHQueryRecycleBinW(NULL)` 会遍历所有驱动器，机械盘休眠时可能阻塞数秒，
+    /// 因此**不能**在消息循环里同步调用（否则 UI 卡死、图标迟迟不出现）。
+    fn request_bin_refresh(&mut self, hwnd: HWND) {
+        if self.bin_query_in_flight {
+            return;
+        }
+        self.bin_query_in_flight = true;
+        let target = hwnd.0 as isize;
+        std::thread::spawn(move || {
+            let state = recycle_state::is_empty_opt();
+            // tag: 0 = 空, 1 = 非空, 2 = 查询失败（保持现状）
+            let tag = match state {
+                Some(true) => 0usize,
+                Some(false) => 1,
+                None => 2,
+            };
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(target as *mut core::ffi::c_void)),
+                    BIN_RESULT_MSG,
+                    WPARAM(tag),
+                    LPARAM(0),
+                );
+            }
+        });
+    }
+
+    fn apply_bin_result(&mut self, tag: usize) {
+        self.bin_query_in_flight = false;
+        if tag == 2 {
+            return;
+        }
+        let empty = tag == 0;
+        if empty == self.bin_empty {
+            return;
+        }
+        self.bin_empty = empty;
+        for ov in self.overlays.values_mut() {
+            ov.set_bin_empty(empty);
+        }
+        crate::logi!("回收站状态变化: empty={empty}");
     }
 
     fn relayout_all(&mut self) {
@@ -310,6 +418,37 @@ impl App {
             menu_add(hmenu, MF_STRING, ID_APPLY_CENTER, "立即设置任务栏居中…");
 
             menu_add(hmenu, MF_SEPARATOR, 0, "");
+            menu_add(
+                hmenu,
+                if cfg.magnify_enabled {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                },
+                ID_MAGNIFY_TOGGLE,
+                "程序坞放大动画",
+            );
+            let mag_sub = CreatePopupMenu().unwrap_or_default();
+            for (id, pct) in [
+                (ID_MAGNIFY_140, 140u32),
+                (ID_MAGNIFY_160, 160),
+                (ID_MAGNIFY_180, 180),
+                (ID_MAGNIFY_200, 200),
+            ] {
+                menu_add(
+                    mag_sub,
+                    if cfg.magnify_scale_percent == pct {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    id,
+                    &format!("{:.1}×", pct as f32 / 100.0),
+                );
+            }
+            menu_add(hmenu, MF_POPUP, mag_sub.0 as usize, "放大倍数");
+
+            menu_add(hmenu, MF_SEPARATOR, 0, "");
             menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
             menu_add(hmenu, MF_STRING, ID_RESTART_EXPLORER, "重启资源管理器…");
             menu_add(hmenu, MF_STRING, ID_OPEN_LOG, "打开日志文件夹");
@@ -386,7 +525,33 @@ impl App {
                 }
             }
             ID_OPEN_BIN => ops::open_recycle_bin(),
-            ID_RESTART_EXPLORER => {
+            ID_MAGNIFY_TOGGLE => {
+                let mut cfg = self.cfg.borrow_mut();
+                cfg.magnify_enabled = !cfg.magnify_enabled;
+                cfg.save();
+                let on = cfg.magnify_enabled;
+                drop(cfg);
+                crate::logi!("程序坞放大动画: {on}");
+                if !on {
+                    for d in self.docks.values_mut() {
+                        d.set_suppressed(false);
+                        d.reset();
+                    }
+                }
+            }
+            ID_MAGNIFY_140 | ID_MAGNIFY_160 | ID_MAGNIFY_180 | ID_MAGNIFY_200 => {
+                let pct = match id {
+                    ID_MAGNIFY_140 => 140u32,
+                    ID_MAGNIFY_180 => 180,
+                    ID_MAGNIFY_200 => 200,
+                    _ => 160,
+                };
+                let mut cfg = self.cfg.borrow_mut();
+                cfg.magnify_scale_percent = pct;
+                cfg.save();
+                drop(cfg);
+                crate::logi!("放大倍数: {}%", pct);
+            }            ID_RESTART_EXPLORER => {
                 if ops::confirm(
                     hwnd,
                     "将强制结束并重启 explorer.exe，屏幕会短暂闪烁。继续吗？",
@@ -419,22 +584,31 @@ impl App {
         let full = self.tick % FULL_SCAN_EVERY == 0;
         self.sync_taskbars(full);
         self.update_input_timer(hwnd);
+        self.update_dock_timer(hwnd);
 
         if full {
-            self.refresh_bin();
+            self.request_bin_refresh(hwnd);
             self.check_alignment(hwnd);
-        }    }
+        }
+    }
 
-    fn on_taskbar_created(&mut self) {
+    fn on_taskbar_created(&mut self, hwnd: HWND) {
         crate::logi!("收到 TaskbarCreated（explorer 重启）");
         if let Some(tray) = &self.tray {
             tray.readd();
         }
         self.sync_taskbars(true);
-        self.refresh_bin();
+        self.request_bin_refresh(hwnd);
     }
 
     fn cleanup(&mut self) {
+        if self.zorder_hook.0 != std::ptr::null_mut() {
+            unsafe {
+                let _ = UnhookWinEvent(self.zorder_hook);
+            }
+            self.zorder_hook = HWINEVENTHOOK(std::ptr::null_mut());
+        }
+        self.docks.clear();
         if let Some(mut tray) = self.tray.take() {
             tray.remove();
         }
@@ -448,6 +622,36 @@ impl App {
     }
 }
 
+/// z 序事件回调需要投递到的消息窗口（只在主线程读写）
+static ZORDER_TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+unsafe extern "system" fn zorder_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _idobject: i32,
+    _idchild: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_REORDER {
+        return;
+    }
+    let raw = ZORDER_TARGET.load(std::sync::atomic::Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    // 回调在安装线程执行；改成投递消息，避免在回调里改窗口状态
+    unsafe {
+        let _ = PostMessageW(
+            Some(HWND(raw as *mut core::ffi::c_void)),
+            ZORDER_MSG,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+}
+
 unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
     if ptr.is_null() {
@@ -456,7 +660,7 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     let app = &mut *ptr;
 
     if msg == app.taskbar_msg && msg != 0 {
-        app.on_taskbar_created();
+        app.on_taskbar_created(hwnd);
         return LRESULT(0);
     }
 
@@ -472,7 +676,20 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         SHCN_MSG => {
-            app.refresh_bin();
+            app.request_bin_refresh(hwnd);
+            LRESULT(0)
+        }
+        BIN_RESULT_MSG => {
+            app.apply_bin_result(wp.0);
+            LRESULT(0)
+        }
+        ZORDER_MSG => {
+            for ov in app.overlays.values_mut() {
+                ov.ensure_on_top();
+            }
+            for d in app.docks.values_mut() {
+                d.ensure_on_top();
+            }
             LRESULT(0)
         }
         SHOW_MENU_MSG => {
@@ -486,6 +703,8 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 for ov in app.overlays.values_mut() {
                     ov.poll_input();
                 }
+            } else if wp.0 == DOCK_TIMER_ID {
+                app.step_docks(hwnd);
             }
             LRESULT(0)
         }
@@ -539,8 +758,26 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
         app.taskbar_msg = RegisterWindowMessageW(pcw(&w("TaskbarCreated")));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *app as *mut App as isize);
 
+        // z 序变化即时通知：TranslucentTB / explorer 把任务栏提到上层时立刻修正
+        ZORDER_TARGET.store(hwnd.0 as isize, std::sync::atomic::Ordering::Relaxed);
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_REORDER,
+            EVENT_OBJECT_REORDER,
+            None,
+            Some(zorder_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        app.zorder_hook = hook;
+        if hook.0.is_null() {
+            crate::logw!("SetWinEventHook 安装失败，仅靠 250ms 轮询守护 z 序");
+        }
+
         app.sync_taskbars(true);
         app.check_alignment(hwnd);
+        // 首屏图标已渲染，回收站状态异步补上（避免机械盘唤醒时卡住启动）
+        app.request_bin_refresh(hwnd);
 
         match Tray::create(hwnd, TRAY_MSG, "better-taskbar：回收站已放到任务栏最左侧") {
             Some(tray) => {
