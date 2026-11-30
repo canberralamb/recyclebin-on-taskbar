@@ -42,6 +42,11 @@ fn fade_range(max_scale: f32) -> f32 {
 }
 /// 数据过期后重新枚举（任务栏内容可能已变）
 const DATA_TTL_SECS: u64 = 20;
+/// 完整 Dock 模式（背景补丁 + 全部图标重绘 + macOS 式大幅位移）。
+/// 用环境变量 `BT_DOCK_FULL=1` 打开，默认关闭以免影响已稳定的方案。
+const FULL_DOCK_ENV: &str = "BT_DOCK_FULL";
+/// 完整模式下的位移强度：可以比覆盖模式大得多，因为原生图标已被背景补丁抹掉
+const PUSH_FULL: f32 = 0.85;
 
 struct Strip {
     bgra: Vec<u8>,
@@ -70,6 +75,8 @@ pub struct Dock {
     pub last_enum_ms: f32,
     /// 窗口锚点（量化到按钮间距），避免光标微动时窗口反复重定位导致闪烁
     anchor_x: i32,
+    /// 完整 Dock 模式：抹平图标带 + 全部图标重绘 + macOS 式大幅位移
+    full_dock: bool,
     /// 已提取的图标缓存（automation_id → 图标），换按钮组合时不必重复提取
     icon_cache: std::collections::HashMap<String, Option<IconImage>>,
     /// 绘制用图标缓存尺寸（base_icon * 2）
@@ -282,6 +289,7 @@ impl Dock {
                 suppressed: false,
                 last_enum_ms: 0.0,
                 anchor_x: taskbar.appbar.left + (taskbar.appbar.right - taskbar.appbar.left) / 2,
+                full_dock: std::env::var_os(FULL_DOCK_ENV).is_some(),
                 icon_cache: std::collections::HashMap::new(),
                 cache_px: 64,
             }))
@@ -542,6 +550,139 @@ impl Dock {
         ((bh as f32 * ICON_BODY_RATIO).round() as i32).max(8)
     }
 
+    /// 完整模式下的位移：macOS 式"以光标为界，两侧各自向外推开"。
+    ///
+    /// 因为原生图标已被背景补丁抹掉，这里不再受"必须盖住原位"的约束，
+    /// 推开量按邻居的增宽量累积，位移可以远大于图标自身的增宽。
+    fn compute_full_push(&self, cursor_x: i32, threshold: f32) -> Vec<f32> {
+        let n = self.buttons.len();
+        let mut out = vec![0.0f32; n];
+        if n == 0 {
+            return out;
+        }
+        // 以光标落在哪个空隙为准划分左右
+        let boundary = self
+            .buttons
+            .iter()
+            .position(|b| cursor_x < (b.rect.left + b.rect.right) / 2)
+            .unwrap_or(n);
+
+        let grow = |i: usize| {
+            let s = self.springs[i].value;
+            if s <= 1.0 {
+                0.0
+            } else {
+                let base = self.base_icon_px() as f32;
+                (base * s - base) * 0.5 * PUSH_FULL / (1.0 + (s - threshold).max(0.0) * 4.0)
+            }
+        };
+
+        // 左侧向左累积
+        let mut acc = 0.0f32;
+        for i in (0..boundary.min(n)).rev() {
+            acc += grow(i);
+            out[i] = -acc;
+        }
+        // 右侧向右累积
+        let mut acc = 0.0f32;
+        for i in boundary..n {
+            acc += grow(i);
+            out[i] = acc;
+        }
+        out
+    }
+
+    /// 用任务栏背景把**图标所在的那条横带**整段抹平，从而彻底摆脱
+    /// "放大图标必须盖住自己原位"的约束——这是能做出 macOS 式大幅位移的前提。
+    ///
+    /// 采样方式：图标只占按钮中间 24 px，上方 12 px 与下方（指示条之上）都是纯背景。
+    /// 按列取上下两条带各自求均值，再垂直线性插值填充，能同时适配横向渐变（TTB 模糊）
+    /// 与纵向渐变（亚克力）。指示条在更下方，不在填充范围内，因此保持原生绘制。
+    fn paint_icon_band(
+        &self,
+        surface: &mut Surface,
+        left: i32,
+        top: i32,
+        width: i32,
+        base_icon: i32,
+        base_bottom: i32,
+    ) -> bool {
+        let Some(strip) = self.strip.as_ref() else {
+            return false;
+        };
+        let band_top = base_bottom - base_icon - 4; // 略高一点，盖住放大图标的原始占位
+        let band_bottom = base_bottom + 1;
+        if band_bottom <= band_top {
+            return false;
+        }
+
+        // 采样行的世界坐标：按钮顶边 +2..+8（纯背景），以及底边 -10..-6（指示条之上）
+        let bar = self.taskbar.rect;
+        let top_y = [bar.top + 2, bar.top + 8];
+        let bot_y = [bar.bottom - 10, bar.bottom - 6];
+
+        let mut col_top = vec![[0f32; 3]; width.max(1) as usize];
+        let mut col_bot = vec![[0f32; 3]; width.max(1) as usize];
+        let mut col_n = vec![0f32; width.max(1) as usize];
+
+        let sample = |world_y0: i32, world_y1: i32, out: &mut Vec<[f32; 3]>, n: &mut Vec<f32>| {
+            for wxp in left..left + width {
+                let sx = wxp - strip.left;
+                if sx < 0 || sx >= strip.w {
+                    continue;
+                }
+                let mut acc = [0f32; 3];
+                let mut cnt = 0f32;
+                for wy in world_y0..=world_y1 {
+                    let sy = wy - strip.top;
+                    if sy < 0 || sy >= strip.h {
+                        continue;
+                    }
+                    let i = ((sy * strip.w + sx) * 4) as usize;
+                    // strip 是预乘 BGRA
+                    acc[0] += strip.bgra[i] as f32;
+                    acc[1] += strip.bgra[i + 1] as f32;
+                    acc[2] += strip.bgra[i + 2] as f32;
+                    cnt += 1.0;
+                }
+                if cnt > 0.0 {
+                    let idx = (wxp - left) as usize;
+                    out[idx] = [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt];
+                    n[idx] += 1.0;
+                }
+            }
+        };
+        sample(top_y[0], top_y[1], &mut col_top, &mut col_n);
+        sample(bot_y[0], bot_y[1], &mut col_bot, &mut col_n);
+
+        let mut filled = false;
+        for row in band_top..band_bottom {
+            let t = ((row - band_top) as f32 / (band_bottom - band_top).max(1) as f32).clamp(0.0, 1.0);
+            for wxp in left..left + width {
+                let idx = (wxp - left) as usize;
+                if col_n[idx] < 1.0 {
+                    continue;
+                }
+                let a = col_top[idx];
+                let b = col_bot[idx];
+                let px = [
+                    (a[0] + (b[0] - a[0]) * t).round().clamp(0.0, 255.0) as u8,
+                    (a[1] + (b[1] - a[1]) * t).round().clamp(0.0, 255.0) as u8,
+                    (a[2] + (b[2] - a[2]) * t).round().clamp(0.0, 255.0) as u8,
+                ];
+                surface.fill_rect(
+                    wxp - left,
+                    row - top,
+                    1,
+                    1,
+                    [px[0], px[1], px[2], 255],
+                );
+                filled = true;
+            }
+        }
+        filled
+    }
+
     /// 推进一帧；返回是否还需要下一帧
     pub fn step(&mut self) -> bool {
         let mut cursor_x = self.anchor_x;
@@ -662,24 +803,51 @@ impl Dock {
         let max_scale = self.cfg.borrow().magnify_max_scale();
         let threshold = draw_threshold(max_scale);
         let fade = fade_range(max_scale);
-        let layout = self.compute_layout(base_icon, cursor_x, threshold);
 
-        let surface = self.surface.as_mut().unwrap();
+        // 先算好位移，再取走画布：paint_icon_band / buttons 都要只读借用 self
+        let full_push = if self.full_dock {
+            Some(self.compute_full_push(cursor_x, threshold))
+        } else {
+            None
+        };
+        let mut surface = match self.surface.take() {
+            Some(s) => s,
+            None => return,
+        };
         surface.clear();
 
-        // 只重绘光标附近放大的那一两个图标。整条 Dock 全量重绘虽然位移更自由，
-        // 但提取到的图标与系统渲染并不一致，整体替换会明显改变观感；
-        // 真正的横向推开留给 XAML 接管（见 docs/PHASE2B.md）。
-        for (i, slot) in self.icons.iter().enumerate() {
-            let Some(icon) = slot else { continue };
-            let Some((cx, draw)) = layout[i] else { continue };
-            let vis = ((self.springs[i].value - threshold) / fade).clamp(0.0, 1.0);
-            if vis <= 0.003 || draw <= 0 {
-                continue;
+        if let Some(push) = full_push {
+            // 完整模式：先把图标带整段抹平（隐藏所有原生图标），再按新的布局重绘**全部**图标。
+            // 这样就摆脱了"放大图标必须盖住自己原位"的约束，可以做出真正的 macOS 式推开。
+            self.paint_icon_band(&mut surface, left, top, width, base_icon, base_bottom);
+            for (i, slot) in self.icons.iter().enumerate() {
+                let Some(icon) = slot else { continue };
+                let scale = self.springs[i].value;
+                let draw = ((base_icon as f32) * scale).round() as i32;
+                if draw <= 0 {
+                    continue;
+                }
+                let cx = (self.buttons[i].rect.left + self.buttons[i].rect.right) as f32 / 2.0
+                    + push[i];
+                let dx = (cx - draw as f32 / 2.0).round() as i32 - left;
+                let dy = base_bottom - draw - top;
+                surface.blend_icon(icon, dx, dy, draw, draw, 1.0);
             }
-            let dx = (cx - draw as f32 / 2.0).round() as i32 - left;
-            let dy = base_bottom - draw - top;
-            surface.blend_icon(icon, dx, dy, draw, draw, vis);
+        } else {
+            let layout = self.compute_layout(base_icon, cursor_x, threshold);
+            // 只重绘光标附近放大的那一两个图标；位移被限制在图标自身增宽量以内，
+            // 这样不会露出下面未重绘的原生图标。
+            for (i, slot) in self.icons.iter().enumerate() {
+                let Some(icon) = slot else { continue };
+                let Some((cx, draw)) = layout[i] else { continue };
+                let vis = ((self.springs[i].value - threshold) / fade).clamp(0.0, 1.0);
+                if vis <= 0.003 || draw <= 0 {
+                    continue;
+                }
+                let dx = (cx - draw as f32 / 2.0).round() as i32 - left;
+                let dy = base_bottom - draw - top;
+                surface.blend_icon(icon, dx, dy, draw, draw, vis);
+            }
         }
 
         if !self.shown {
@@ -729,6 +897,7 @@ impl Dock {
         if let Err(e) = surface.upload(self.hwnd, left, top) {
             crate::logw!("Dock UpdateLayeredWindow 失败: {e:?}");
         }
+        self.surface = Some(surface);
     }
 
     /// 任务栏被 TTB 等提到上层时保持可见

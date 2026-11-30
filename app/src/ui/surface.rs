@@ -166,6 +166,27 @@ impl Surface {
         }
     }
 
+    /// 覆盖式填充矩形（用于背景补丁，直接写入，不与目标混合）
+    pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: [u8; 4]) {
+        for row in 0..h {
+            let py = y + row;
+            if py < 0 || py >= self.h {
+                continue;
+            }
+            for col in 0..w {
+                let px = x + col;
+                if px < 0 || px >= self.w {
+                    continue;
+                }
+                let i = ((py * self.w + px) * 4) as usize;
+                self.pixels[i] = color[0];
+                self.pixels[i + 1] = color[1];
+                self.pixels[i + 2] = color[2];
+                self.pixels[i + 3] = color[3];
+            }
+        }
+    }
+
     pub fn commit(&mut self) {
         unsafe {
             std::ptr::copy_nonoverlapping(self.pixels.as_ptr(), self.bits, self.pixels.len());
