@@ -415,8 +415,12 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
     Windows 11 移除了"小任务栏"选项，该注册表值不再被读取。
     处理：主程序仍保留该能力（Win10 上可用，用 `CurrentBuild < 22000` 判断），
     Win11 上菜单项置灰并如实标注「Windows 11 已移除该设置」，不假装能用。
-- 3b（Windhawk mod，必做）：真实任务栏高度只能靠 mod。按 §6.11 交付独立 mod 工程；
-  先在社区 mod 上跑通"连续高度 + 图标尺寸"，再决定自研或引导用户安装现成 mod。
+- 3b（Windhawk mod，必做）：真实任务栏高度只能靠 mod。
+  **勘察已完成，见 [PHASE3B.md](./PHASE3B.md)**：已查明社区 mod 的 hook 点与做法、
+  并打通了"不用 Windows SDK 也能拿到 XAML IID 与 vtable 槽位"的路径
+  （`IFrameworkElement = FE08F13D-DC6A-5495-AD44-C2D8D21863B0`，`put_Height` = 槽 18）。
+  当前阻塞：本机无管理员权限 → Windhawk 装不了 → mod 形态无法验证。
+  待定载体（见 PHASE3B §4）：Windhawk mod / 主程序自注入 DLL / 引导用户装现成 mod。
 
 **验收**：自绘元素缩放即时生效且不影响系统缩放（✅ 已验证）；三档切换生效（Win10）；
 mod 与 TTB 同开无异常；卸载 mod 后系统任务栏恢复原状且不残留。
