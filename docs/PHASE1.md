@@ -1,7 +1,7 @@
 # Phase 1 实施与验收记录（功能1 MVP）
 
 > 日期：2026-11-27 · 环境：Windows 11 24H2 26100 · 2560×1440 100% · 深色主题
-> 产物：`app/`（正式工程）· 截图：[任务栏图标](assets/phase1_taskbar_icon.png) · 日志：`%LOCALAPPDATA%\BetterTaskbar\better-taskbar.log`
+> 产物：`app/`（正式工程）· 截图：[任务栏图标](assets/phase1_taskbar_icon.png) · 日志：`%LOCALAPPDATA%\RecycleBinOnTaskbar\recyclebin-on-taskbar.log`
 
 ---
 
@@ -11,7 +11,7 @@
 |---|---|---|
 | 入口 | [main.rs](../app/src/main.rs) | 单实例、DPI、崩溃兜底、命令行开关 |
 | 主控 | [app.rs](../app/src/app.rs) | 消息窗口、托盘菜单、任务栏同步、对齐守护 |
-| 配置 | [config.rs](../app/src/config.rs) | `HKCU\Software\BetterTaskbar` |
+| 配置 | [config.rs](../app/src/config.rs) | `HKCU\Software\RecycleBinOnTaskbar` |
 | 托盘 | [tray.rs](../app/src/tray.rs) | 图标 + 气泡 |
 | 任务栏 | [taskbar.rs](../app/src/platform/taskbar.rs) | 主/副屏发现、几何、自动隐藏判定 |
 | 自启 | [startup.rs](../app/src/platform/startup.rs) | Run 键开关 |
@@ -23,7 +23,7 @@
 | 拖放 | [drop_target.rs](../app/src/shell/drop_target.rs) | `IDropTarget` → `IFileOperation` |
 | 自检 | [selftest.rs](../app/src/selftest.rs) | 无界面验收（drop/menu/purge） |
 
-构建：`.\build.ps1 build -p better-taskbar --release`（产物 `C:\bt-target\release\better-taskbar.exe`）
+构建：`.\build.ps1 build -p recyclebin-on-taskbar --release`（产物 `C:\bt-target\release\recyclebin-on-taskbar.exe`）
 
 ---
 
@@ -37,7 +37,7 @@
 | 点击打开 | ✅ | 合成点击 → 日志 `点击回收站图标 -> 打开` → "回收站" 窗口出现 |
 | 右键原生菜单 | ✅ | 11 项，含图标：打开 / 固定到快速访问 / 清空回收站 / 恢复误删文件▶ / 固定到开始 / 创建快捷方式 / 属性 |
 | explorer 重启后恢复 | ✅ | kill explorer → 日志 `任务栏 656146 消失，移除叠加层` → `收到 TaskbarCreated` → 为新 hwnd `198872` 重建叠加层 |
-| 开机自启开关 | ✅ | `--set-autostart=on` 写入 `"...\better-taskbar.exe" --autostart`，`=off` 后键值删除 |
+| 开机自启开关 | ✅ | `--set-autostart=on` 写入 `"...\recyclebin-on-taskbar.exe" --autostart`，`=off` 后键值删除 |
 | 空/满图标切换 | ⚠️ 逻辑就绪，未实测 | 见 §5 |
 | 空闲 RSS ≤ 15 MB | ⚠️ 15.9 MB（工作集） | 私有内存仅 **2.34 MB**，其余为共享系统 DLL 页 |
 | 空闲 CPU ≈ 0% | ⚠️ **0.23%**（单核） | 悬停时 0.63% |
@@ -145,16 +145,16 @@
 命令行开关：
 
 ```
-better-taskbar.exe                 正常启动
-better-taskbar.exe --autostart     静默启动（不弹气泡，自启时使用）
-better-taskbar.exe --quit          退出已运行实例
-better-taskbar.exe --set-autostart=on|off
-better-taskbar.exe --selftest-drop     拖放链路自检（会临时放 1 个文件并自动清理）
-better-taskbar.exe --selftest-menu     右键菜单自检（不弹窗）
-better-taskbar.exe --purge-test-items  清理自检遗留的测试条目
+recyclebin-on-taskbar.exe                 正常启动
+recyclebin-on-taskbar.exe --autostart     静默启动（不弹气泡，自启时使用）
+recyclebin-on-taskbar.exe --quit          退出已运行实例
+recyclebin-on-taskbar.exe --set-autostart=on|off
+recyclebin-on-taskbar.exe --selftest-drop     拖放链路自检（会临时放 1 个文件并自动清理）
+recyclebin-on-taskbar.exe --selftest-menu     右键菜单自检（不弹窗）
+recyclebin-on-taskbar.exe --purge-test-items  清理自检遗留的测试条目
 ```
 
-日志：`%LOCALAPPDATA%\BetterTaskbar\better-taskbar.log`（>512 KB 自动滚动）
+日志：`%LOCALAPPDATA%\RecycleBinOnTaskbar\recyclebin-on-taskbar.log`（>512 KB 自动滚动）
 
 ---
 

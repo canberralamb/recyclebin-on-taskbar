@@ -11,7 +11,7 @@
 # Usage:
 #   .\build.ps1                      # cargo build
 #   .\build.ps1 build --release      # cargo build --release
-#   .\build.ps1 run -p bt-spike -- s1
+#   .\build.ps1 run -p recyclebin-on-taskbar
 param()
 
 $ErrorActionPreference = 'Stop'

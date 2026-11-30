@@ -1,4 +1,4 @@
-﻿//! better-taskbar 入口：单实例、DPI、崩溃兜底
+//! recyclebin-on-taskbar 入口：单实例、DPI、崩溃兜底
 
 #![windows_subsystem = "windows"]
 #![allow(dead_code)]
@@ -6,11 +6,9 @@
 mod app;
 mod config;
 mod diagnostics;
-mod hook_ctl;
 mod platform;
 mod selftest;
 mod shell;
-mod symbols;
 mod tray;
 mod ui;
 mod util;
@@ -28,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::util::{current_exe_string, data_dir, pcw, w};
 use windows::core::PCWSTR;
 
-const MUTEX_NAME: &str = "BetterTaskbar.SingleInstance";
+const MUTEX_NAME: &str = "RecycleBinOnTaskbar.SingleInstance";
 
 unsafe extern "system" fn crash_filter(info: *const EXCEPTION_POINTERS) -> i32 {
     let code = if info.is_null() {
@@ -45,11 +43,11 @@ fn main() {
         crate::loge!("panic: {info}");
         let dir = data_dir();
         let text = w(&format!(
-            "better-taskbar 发生异常并退出。\n\n详情见日志：\n{}\n\n{}",
-            dir.join("better-taskbar.log").display(),
+            "recyclebin-on-taskbar 发生异常并退出。\n\n详情见日志：\n{}\n\n{}",
+            dir.join("recyclebin-on-taskbar.log").display(),
             info
         ));
-        let title = w("better-taskbar");
+        let title = w("recyclebin-on-taskbar");
         unsafe {
             MessageBoxW(
                 None,
@@ -95,76 +93,13 @@ fn main() {
         return;
     }
 
-    // Phase 3：任务栏尺寸三档（TaskbarSi）。需重启 explorer 生效。
-    if let Some(cmd) = args.iter().find(|a| a.starts_with("--taskbar-size=")) {
-        let si: u32 = cmd
-            .rsplit('=')
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1);
-        if !config::taskbar_si_supported() {
-            crate::logw!(
-                "本机 Windows 11 已移除 TaskbarSi（build >= 22000），写入 si={si} 不会生效；真实任务栏高度需 Phase 3b 的 mod"
-            );
-            return;
-        }
-        let changed = config::set_taskbar_size(si);
-        crate::logi!(
-            "taskbar-size si={} changed={} (当前读取值={:?})",
-            si,
-            changed,
-            config::taskbar_si()
-        );
-        return;
-    }
-
-    // Phase 3：自绘元素缩放（只影响我们自己画的图标；运行中的实例会即时重排）
-    if let Some(cmd) = args.iter().find(|a| a.starts_with("--icon-scale=")) {
-        let pct: u32 = cmd
-            .rsplit('=')
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
-        let mut cfg = config::Config::load();
-        cfg.icon_scale = (pct as f32 / 100.0).clamp(0.8, 1.5);
-        cfg.save();
-        crate::logi!("icon-scale {}% -> {}", pct, cfg.icon_scale);
-        let cls = w("BetterTaskbarMsg");
-        if let Ok(hwnd) = unsafe { FindWindowW(pcw(&cls), PCWSTR::null()) } {
-            if !hwnd.is_invalid() {
-                let _ = unsafe {
-                    PostMessageW(Some(hwnd), crate::app::RELOAD_CONFIG_MSG, WPARAM(0), LPARAM(0))
-                };
-            }
-        }
-        return;
-    }
-
-    // Phase 3b：任务栏本体倍率（注入 hook 改 Taskbar.View.dll 的布局计算）
-    if let Some(cmd) = args.iter().find(|a| a.starts_with("--taskbar-scale=")) {
-        let pct: u32 = cmd
-            .rsplit('=')
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(100);
-        let scale = (pct as f32 / 100.0).clamp(0.8, 1.5);
-        let mut cfg = config::Config::load();
-        cfg.taskbar_scale = scale;
-        cfg.save();
-        match hook_ctl::set_scale(scale, true) {
-            Ok(msg) => crate::logi!("taskbar-scale {pct}%: {msg}"),
-            Err(e) => crate::loge!("taskbar-scale {pct}% 失败: {e}"),
-        }
-        return;
-    }
-
     // Phase 4：让运行中的实例打开设置窗口 / 导出诊断（也方便脚本与自测）
     for (flag, cmd_id) in [
         ("--open-settings", app::ID_OPEN_SETTINGS),
         ("--export-diagnostics", app::ID_EXPORT_DIAG),
     ] {
         if args.iter().any(|a| a == flag) {
-            let cls = w("BetterTaskbarMsg");
+            let cls = w("RecycleBinOnTaskbarMsg");
             if let Ok(hwnd) = unsafe { FindWindowW(pcw(&cls), PCWSTR::null()) } {
                 if !hwnd.is_invalid() {
                     let _ = unsafe {
@@ -195,7 +130,7 @@ fn main() {
         Err(_) => false,
     };
     if already {
-        let cls = w("BetterTaskbarMsg");
+        let cls = w("RecycleBinOnTaskbarMsg");
         let target = unsafe { FindWindowW(pcw(&cls), PCWSTR::null()) };
         match target {
             Ok(hwnd) if !hwnd.is_invalid() => unsafe {
@@ -221,17 +156,17 @@ fn main() {
     }
 
     crate::logi!(
-        "=== better-taskbar {} 启动 (autostart={autostart}) exe={} ===",
+        "=== recyclebin-on-taskbar {} 启动 (autostart={autostart}) exe={} ===",
         env!("CARGO_PKG_VERSION"),
         current_exe_string()
     );
 
+    platform::startup::migrate_legacy();
     let cfg = config::Config::load();
     crate::logi!(
-        "config: show_bin={} align_guard={:?} icon_scale={}",
+        "config: show_bin={} align_guard={:?}",
         cfg.show_recycle_bin,
-        cfg.align_guard,
-        cfg.icon_scale
+        cfg.align_guard
     );
 
     if let Err(e) = app::run(cfg, autostart) {

@@ -16,7 +16,6 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, AlignGuard, Config};
-use crate::hook_ctl;
 use crate::platform::{startup, taskbar};
 use crate::shell::{ops, recycle_state};
 use crate::tray::Tray;
@@ -45,18 +44,6 @@ pub(crate) const ID_ALIGN_OFF: usize = 110;
 pub(crate) const ID_ALIGN_PROMPT: usize = 111;
 pub(crate) const ID_ALIGN_AUTO: usize = 112;
 pub(crate) const ID_APPLY_CENTER: usize = 113;
-pub(crate) const ID_SIZE_SMALL: usize = 150;
-pub(crate) const ID_SIZE_MEDIUM: usize = 151;
-pub(crate) const ID_SIZE_LARGE: usize = 152;
-pub(crate) const ID_SIZE_UNSUPPORTED: usize = 153;
-pub(crate) const ID_ICONSCALE_80: usize = 160;
-pub(crate) const ID_ICONSCALE_100: usize = 161;
-pub(crate) const ID_ICONSCALE_120: usize = 162;
-pub(crate) const ID_ICONSCALE_150: usize = 163;
-pub(crate) const ID_TS_SCALE_80: usize = 170;
-pub(crate) const ID_TS_SCALE_100: usize = 171;
-pub(crate) const ID_TS_SCALE_125: usize = 172;
-pub(crate) const ID_TS_SCALE_150: usize = 173;
 pub(crate) const ID_OPEN_BIN: usize = 120;
 pub(crate) const ID_RESTART_EXPLORER: usize = 121;
 pub(crate) const ID_OPEN_LOG: usize = 122;
@@ -87,34 +74,8 @@ fn menu_add(hmenu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
     }
 }
 
-/// 应用任务栏倍率；遇到未知 Windows build 时先问用户是否联网取符号。
-///
-/// 这是 hybrid 策略的最后一环：内置偏移表 → 注册表缓存 → 联网下载 PDB。
-pub(crate) fn apply_taskbar_scale(hwnd: HWND, scale: f32) -> std::result::Result<String, String> {
-    match hook_ctl::set_scale(scale, false) {
-        Ok(msg) => Ok(msg),
-        Err(hook_ctl::ScaleError::NeedDownload(ver)) => {
-            let yes = ops::confirm(
-                hwnd,
-                &format!(
-                    "当前 Windows 的 Taskbar.View 版本是 {ver}，本程序还没有它的内置偏移表。\n\n\
-                     可以从 Microsoft 公开符号服务器下载该版本的调试符号（约几十 MB，只需一次，\
-                     缓存到 %LOCALAPPDATA%\\BetterTaskbar\\symbols），用来算出需要的函数地址。\n\n\
-                     现在下载吗？"
-                ),
-                "better-taskbar",
-            );
-            if !yes {
-                return Err("已取消（该 Windows build 需要联网获取符号后才能调尺寸）".into());
-            }
-            hook_ctl::set_scale(scale, true).map_err(|e| e.to_string())
-        }
-        Err(e) => Err(e.to_string()),
-    }
-}
-
 /// 构建托盘菜单（独立成函数，便于自检枚举菜单项）
-pub(crate) fn build_tray_menu(cfg: &Config, autostart: bool, hook_active: bool) -> Option<HMENU> {
+pub(crate) fn build_tray_menu(cfg: &Config, autostart: bool) -> Option<HMENU> {
     let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
         return None;
     };
@@ -175,89 +136,13 @@ pub(crate) fn build_tray_menu(cfg: &Config, autostart: bool, hook_active: bool) 
         menu_add(hmenu, MF_POPUP, sub.0 as usize, "任务栏对齐守护");
         menu_add(hmenu, MF_STRING, ID_APPLY_CENTER, "立即设置任务栏居中…");
         menu_add(hmenu, MF_SEPARATOR, 0, "");
-        // Phase 3：任务栏本体尺寸。Windows 11 已移除该设置，这里只如实说明状态。
-        if config::taskbar_si_supported() {
-            let size_sub = CreatePopupMenu().unwrap_or_default();
-            let cur_si = config::current_taskbar_size();
-            for (id, si, label) in [
-                (ID_SIZE_SMALL, 0u32, "小"),
-                (ID_SIZE_MEDIUM, 1u32, "中"),
-                (ID_SIZE_LARGE, 2u32, "大"),
-            ] {
-                menu_add(
-                    size_sub,
-                    if cur_si == si {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                    id,
-                    label,
-                );
-            }
-            menu_add(hmenu, MF_POPUP, size_sub.0 as usize, "任务栏尺寸（需重启 explorer）");
-        } else {
-            // Windows 11：走 Phase 3b 的注入 hook，倍率连续可调
-            let ts_sub = CreatePopupMenu().unwrap_or_default();
-            let cur_ts = (cfg.taskbar_scale * 100.0).round() as u32;
-            for (id, pct) in [
-                (ID_TS_SCALE_80, 80u32),
-                (ID_TS_SCALE_100, 100),
-                (ID_TS_SCALE_125, 125),
-                (ID_TS_SCALE_150, 150),
-            ] {
-                let label = if pct == 100 {
-                    "1.0x（系统默认，不注入）".to_string()
-                } else {
-                    format!("{:.2}x", pct as f32 / 100.0)
-                };
-                menu_add(
-                    ts_sub,
-                    if cur_ts == pct {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    },
-                    id,
-                    &label,
-                );
-            }
-            let title = if hook_active {
-                "任务栏尺寸（注入 hook 中）"
-            } else {
-                "任务栏尺寸（需注入 explorer）"
-            };
-            menu_add(hmenu, MF_POPUP, ts_sub.0 as usize, title);
-        }
-        // Phase 3：自绘元素（回收站图标）独立缩放，即时生效
-        let scale_sub = CreatePopupMenu().unwrap_or_default();
-        let cur_scale = (cfg.icon_scale * 100.0).round() as u32;
-        for (id, pct) in [
-            (ID_ICONSCALE_80, 80u32),
-            (ID_ICONSCALE_100, 100),
-            (ID_ICONSCALE_120, 120),
-            (ID_ICONSCALE_150, 150),
-        ] {
-            menu_add(
-                scale_sub,
-                if cur_scale == pct {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                },
-                id,
-                &format!("{:.1}x", pct as f32 / 100.0),
-            );
-        }
-        menu_add(hmenu, MF_POPUP, scale_sub.0 as usize, "回收站图标缩放");
-        menu_add(hmenu, MF_SEPARATOR, 0, "");
         menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
         menu_add(hmenu, MF_STRING, ID_RESTART_EXPLORER, "重启资源管理器…");
         menu_add(hmenu, MF_STRING, ID_OPEN_LOG, "打开日志文件夹");
         menu_add(hmenu, MF_SEPARATOR, 0, "");
         menu_add(hmenu, MF_STRING, ID_OPEN_SETTINGS, "设置…");
         menu_add(hmenu, MF_STRING, ID_EXPORT_DIAG, "导出诊断…");
-        menu_add(hmenu, MF_STRING, ID_ABOUT, "关于 better-taskbar");
+        menu_add(hmenu, MF_STRING, ID_ABOUT, "关于 recyclebin-on-taskbar");
         menu_add(hmenu, MF_STRING, ID_EXIT, "退出");
     }
 
@@ -463,7 +348,7 @@ impl App {
         } else if let Some(tray) = &self.tray {
             tray.balloon(
                 "任务栏对齐方式已改为「靠左」",
-                "better-taskbar 的回收站图标需要任务栏居中，已暂时隐藏图标。"
+                "recyclebin-on-taskbar 的回收站图标需要任务栏居中，已暂时隐藏图标。"
             , true);
         }
 
@@ -480,7 +365,7 @@ impl App {
 
         let cfg = self.cfg.borrow().clone();
         let autostart = startup::is_enabled();
-        let Some(hmenu) = build_tray_menu(&cfg, autostart, hook_ctl::is_active()) else {
+        let Some(hmenu) = build_tray_menu(&cfg, autostart) else {
             return;
         };
         unsafe {
@@ -546,89 +431,26 @@ impl App {
                 if ops::confirm(
                     hwnd,
                     "已把任务栏对齐方式设为「居中」。\n\n需要重启资源管理器才能生效（屏幕会短暂闪烁）。现在重启吗？",
-                    "better-taskbar",
+                    "recyclebin-on-taskbar",
                 ) {
                     ops::restart_explorer();
                 }
-            }
-            ID_SIZE_SMALL | ID_SIZE_MEDIUM | ID_SIZE_LARGE => {
-                let si = match id {
-                    ID_SIZE_SMALL => 0u32,
-                    ID_SIZE_LARGE => 2,
-                    _ => 1,
-                };
-                let label = match si {
-                    0 => "小",
-                    2 => "大",
-                    _ => "中",
-                };
-                if !config::set_taskbar_size(si) {
-                    crate::logi!("任务栏尺寸已是「{label}」，无需改动");
-                    return;
-                }
-                crate::logi!("任务栏尺寸 -> {label}（TaskbarSi={si}），需重启 explorer 生效");
-                if ops::confirm(
-                    hwnd,
-                    &format!(
-                        "已把任务栏尺寸设为「{label}」。\n\n需要重启资源管理器才能生效（屏幕会短暂闪烁）。现在重启吗？"
-                    ),
-                    "better-taskbar",
-                ) {
-                    ops::restart_explorer();
-                }
-            }
-            ID_TS_SCALE_80 | ID_TS_SCALE_100 | ID_TS_SCALE_125 | ID_TS_SCALE_150 => {
-                let pct = match id {
-                    ID_TS_SCALE_80 => 80u32,
-                    ID_TS_SCALE_125 => 125,
-                    ID_TS_SCALE_150 => 150,
-                    _ => 100,
-                };
-                let scale = pct as f32 / 100.0;
-                {
-                    let mut cfg = self.cfg.borrow_mut();
-                    cfg.taskbar_scale = scale;
-                    cfg.save();
-                }
-                match apply_taskbar_scale(hwnd, scale) {
-                    Ok(msg) => crate::logi!("任务栏尺寸 {pct}%: {msg}"),
-                    Err(e) => {
-                        crate::logi!("任务栏尺寸 {pct}% 失败: {e}");
-                        ops::info(hwnd, &format!("调整任务栏尺寸失败：\n\n{e}"), "better-taskbar");
-                    }
-                }
-            }
-            ID_ICONSCALE_80 | ID_ICONSCALE_100 | ID_ICONSCALE_120 | ID_ICONSCALE_150 => {
-                let pct = match id {
-                    ID_ICONSCALE_80 => 80u32,
-                    ID_ICONSCALE_120 => 120,
-                    ID_ICONSCALE_150 => 150,
-                    _ => 100,
-                };
-                {
-                    let mut cfg = self.cfg.borrow_mut();
-                    cfg.icon_scale = pct as f32 / 100.0;
-                    cfg.save();
-                }
-                // 尺寸变了要立刻重排叠加层，而不是等下一次设置变更
-                self.relayout_all();
-                crate::logi!("回收站图标缩放: {pct}%");
             }
             ID_OPEN_SETTINGS => crate::ui::settings::open(hwnd),
             ID_EXPORT_DIAG => match crate::diagnostics::export() {
                 Ok(p) => ops::info(
                     hwnd,
                     &format!("诊断报告已生成：\n\n{}", p.display()),
-                    "better-taskbar",
+                    "recyclebin-on-taskbar",
                 ),
-                Err(e) => ops::info(hwnd, &format!("导出诊断失败：\n\n{e}"), "better-taskbar"),
+                Err(e) => ops::info(hwnd, &format!("导出诊断失败：\n\n{e}"), "recyclebin-on-taskbar"),
             },
             ID_OPEN_BIN => ops::open_recycle_bin(),
             ID_RESTART_EXPLORER => {
                 if ops::confirm(
                     hwnd,
                     "将强制结束并重启 explorer.exe，屏幕会短暂闪烁。继续吗？",
-                    "better-taskbar",
+                    "recyclebin-on-taskbar",
                 ) {
                     ops::restart_explorer();
                 }
@@ -637,11 +459,11 @@ impl App {
             ID_ABOUT => ops::info(
                 hwnd,
                 &format!(
-                    "better-taskbar {}\n\n把回收站放到任务栏最左侧。\n\n日志：{}",
+                    "recyclebin-on-taskbar {}\n\n把回收站放到任务栏最左侧。\n\n日志：{}",
                     env!("CARGO_PKG_VERSION"),
                     data_dir().display()
                 ),
-                "关于 better-taskbar",
+                "关于 recyclebin-on-taskbar",
             ),
             ID_EXIT => unsafe {
                 let _ = DestroyWindow(hwnd);
@@ -669,26 +491,11 @@ impl App {
         if let Some(tray) = &self.tray {
             tray.readd();
         }
-        // explorer 重启会丢掉注入的 hook；配置里还开着倍率就补回来
-        let scale = self.cfg.borrow().taskbar_scale;
-        if (scale - 1.0).abs() > f32::EPSILON {
-            match hook_ctl::set_scale(scale, false) {
-                Ok(msg) => crate::logi!("explorer 重启后重装 hook: {msg}"),
-                Err(e) => crate::loge!("explorer 重启后重装 hook 失败: {e}"),
-            }
-        }
         self.sync_taskbars(true);
         self.request_bin_refresh(hwnd);
     }
 
     fn cleanup(&mut self) {
-        // 退出时还原任务栏：hook 注入在 explorer 里，留着会让用户"关不掉"
-        if hook_ctl::is_active() {
-            match hook_ctl::disable() {
-                Ok(()) => crate::logi!("退出时已还原任务栏尺寸"),
-                Err(e) => crate::logw!("退出时还原任务栏失败: {e}"),
-            }
-        }
         if self.zorder_hook.0 != std::ptr::null_mut() {
             unsafe {
                 let _ = UnhookWinEvent(self.zorder_hook);
@@ -777,13 +584,17 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         RELOAD_CONFIG_MSG => {
             let loaded = Config::load();
-            crate::logi!("外部配置变更，重新加载：icon_scale={}", loaded.icon_scale);
+            crate::logi!("外部配置变更，重新加载");
             *app.cfg.borrow_mut() = loaded;
             app.relayout_all();
             LRESULT(0)
         }
         SHOW_MENU_MSG => {
             app.show_menu(hwnd);
+            LRESULT(0)
+        }
+        RUN_COMMAND_MSG => {
+            app.handle_menu(hwnd, wp.0 as usize);
             LRESULT(0)
         }
         WM_TIMER => {
@@ -818,7 +629,7 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
 
     unsafe {
         let hinst = GetModuleHandleW(PCWSTR::null())?;
-        let cls = w("BetterTaskbarMsg");
+        let cls = w("RecycleBinOnTaskbarMsg");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(msg_proc),
             hInstance: HINSTANCE(hinst.0),
@@ -867,13 +678,13 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
         // 首屏图标已渲染，回收站状态异步补上（避免机械盘唤醒时卡住启动）
         app.request_bin_refresh(hwnd);
 
-        match Tray::create(hwnd, TRAY_MSG, "better-taskbar：回收站已放到任务栏最左侧") {
+        match Tray::create(hwnd, TRAY_MSG, "recyclebin-on-taskbar：回收站已放到任务栏最左侧") {
             Some(tray) => {
                 app.tray = Some(tray);
                 if !silent {
                     if let Some(t) = &app.tray {
                         t.balloon(
-                            "better-taskbar 已启动",
+                            "recyclebin-on-taskbar 已启动",
                             "回收站图标已出现在任务栏最左侧。右键托盘图标可打开菜单。",
                             false,
                         );
@@ -902,14 +713,6 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
 
         SetTimer(Some(hwnd), TIMER_ID, TIMER_MS, None);
         crate::logi!("已启动：任务栏数量={}", app.overlays.len());
-        // 上次退出前开着倍率的话恢复它（explorer 可能在此期间重启过）
-        let scale = app.cfg.borrow().taskbar_scale;
-        if (scale - 1.0).abs() > f32::EPSILON {
-            match hook_ctl::set_scale(scale, false) {
-                Ok(msg) => crate::logi!("启动时恢复任务栏尺寸: {msg}"),
-                Err(e) => crate::logw!("启动时恢复任务栏尺寸失败: {e}（在设置里重选一次即可）"),
-            }
-        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -922,6 +725,6 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
         drop(app);
     }
 
-    crate::logi!("=== better-taskbar 退出 ===");
+    crate::logi!("=== recyclebin-on-taskbar 退出 ===");
     Ok(())
 }

@@ -137,7 +137,7 @@ fn ensure_class() -> Result<()> {
     }
     unsafe {
         let hinst = GetModuleHandleW(PCWSTR::null())?;
-        let cls = w("BetterTaskbarOverlay");
+        let cls = w("RecycleBinOnTaskbarOverlay");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(overlay_proc),
             hInstance: HINSTANCE(hinst.0),
@@ -159,7 +159,7 @@ impl Overlay {
         ensure_class()?;
         unsafe {
             let hinst = GetModuleHandleW(PCWSTR::null())?;
-            let cls = w("BetterTaskbarOverlay");
+            let cls = w("RecycleBinOnTaskbarOverlay");
             let hwnd = CreateWindowExW(
                 WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 pcw(&cls),
@@ -466,9 +466,8 @@ impl Overlay {
 
     pub fn layout(&mut self) {
         let dpi = self.taskbar.dpi;
-        let scale = self.cfg.borrow().icon_scale;
-        let icon_px = ((24.0 * scale) * dpi as f32 / 96.0).round() as i32;
-        let win_px = ((WINDOW_LOGICAL * scale) * dpi as f32 / 96.0).round() as i32;
+        let icon_px = (24.0 * dpi as f32 / 96.0).round() as i32;
+        let win_px = (WINDOW_LOGICAL * dpi as f32 / 96.0).round() as i32;
         let rc = self.anchor_rect(win_px);
 
         let size_changed = icon_px != self.icon_px || win_px != self.win_px;

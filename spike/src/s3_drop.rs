@@ -238,7 +238,7 @@ fn purge_from_bin(psf: &IShellFolder, pidl: *mut ITEMIDLIST) -> Result<()> {
     }
 }
 
-const MARKER: &[u8] = b"better-taskbar spike drop test";
+const MARKER: &[u8] = b"recyclebin-on-taskbar spike drop test";
 
 /// 直接按 $R/$I 配对清理本次测试写入回收站的条目。
 /// （shell 的 IShellFolder 在本机枚举回收站返回 0 项，见 s3 日志，因此走文件系统层）
@@ -312,7 +312,7 @@ pub fn run() -> Result<()> {
     let dir = std::env::temp_dir().join("bt-spike");
     std::fs::create_dir_all(&dir).ok();
     let file = dir.join(format!("bt-spike-drop-{stamp}.txt"));
-    std::fs::write(&file, b"better-taskbar spike drop test").ok();
+    std::fs::write(&file, b"recyclebin-on-taskbar spike drop test").ok();
     let file_str = file.display().to_string();
     log.kv("temp file", &file_str);
     log.kv("temp file exists", file.exists());

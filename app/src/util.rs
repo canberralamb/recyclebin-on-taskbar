@@ -36,13 +36,13 @@ pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    let dir = base.join("BetterTaskbar");
+    let dir = base.join("RecycleBinOnTaskbar");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
 
 fn log_path() -> PathBuf {
-    data_dir().join("better-taskbar.log")
+    data_dir().join("recyclebin-on-taskbar.log")
 }
 
 /// 追加一行日志；超过 512 KB 时滚动一次。
@@ -50,7 +50,7 @@ pub fn log_line(level: &str, msg: &str) {
     let path = log_path();
     if let Ok(md) = std::fs::metadata(&path) {
         if md.len() > 512 * 1024 {
-            let _ = std::fs::rename(&path, data_dir().join("better-taskbar.old.log"));
+            let _ = std::fs::rename(&path, data_dir().join("recyclebin-on-taskbar.old.log"));
         }
     }
 

@@ -9,15 +9,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::app::{
-    ID_ALIGN_AUTO, ID_ALIGN_OFF, ID_ALIGN_PROMPT, ID_AUTOSTART, ID_EXPORT_DIAG, ID_ICONSCALE_100,
-    ID_ICONSCALE_120, ID_ICONSCALE_150, ID_ICONSCALE_80, ID_OPEN_BIN, ID_OPEN_LOG,
-    ID_RESTART_EXPLORER, ID_SHOW_BIN, ID_TS_SCALE_100, ID_TS_SCALE_125, ID_TS_SCALE_150,
-    ID_TS_SCALE_80, RUN_COMMAND_MSG,
+    ID_ALIGN_AUTO, ID_ALIGN_OFF, ID_ALIGN_PROMPT, ID_AUTOSTART, ID_EXPORT_DIAG, ID_OPEN_BIN,
+    ID_OPEN_LOG, ID_RESTART_EXPLORER, ID_SHOW_BIN, RUN_COMMAND_MSG,
 };
 use crate::config::{AlignGuard, Config};
 use crate::util::w;
 
-const CLASS: &str = "BetterTaskbarSettings";
+const CLASS: &str = "RecycleBinOnTaskbarSettings";
 const ID_CLOSE: usize = 900;
 
 static mut OWNER: HWND = HWND(std::ptr::null_mut());
@@ -48,7 +46,7 @@ pub fn open(owner: HWND) {
             crate::logw!("RegisterClassW 返回 0（多半是已注册）: {}", GetLastError().0);
         }
 
-        let title = w("better-taskbar 设置");
+        let title = w("recyclebin-on-taskbar 设置");
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(cls.as_ptr()),
@@ -57,7 +55,7 @@ pub fn open(owner: HWND) {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             430,
-            470,
+            254,
             Some(owner),
             None,
             Some(hinst),
@@ -124,28 +122,16 @@ unsafe fn build_controls(hwnd: HWND) {
         add(hwnd, "BUTTON", "显示回收站图标", BS_AUTOCHECKBOX, 20, 16, 240, 24, ID_SHOW_BIN);
         add(hwnd, "BUTTON", "开机自启", BS_AUTOCHECKBOX, 20, 44, 240, 24, ID_AUTOSTART);
 
-        add(hwnd, "BUTTON", "任务栏尺寸（注入 hook）", BS_GROUPBOX, 16, 78, 386, 92, 0);
-        add(hwnd, "BUTTON", "0.80x", BS_AUTORADIOBUTTON | WS_GROUP.0 as i32, 34, 100, 90, 22, ID_TS_SCALE_80);
-        add(hwnd, "BUTTON", "1.00x（默认）", BS_AUTORADIOBUTTON, 130, 100, 130, 22, ID_TS_SCALE_100);
-        add(hwnd, "BUTTON", "1.25x", BS_AUTORADIOBUTTON, 34, 126, 90, 22, ID_TS_SCALE_125);
-        add(hwnd, "BUTTON", "1.50x", BS_AUTORADIOBUTTON, 130, 126, 90, 22, ID_TS_SCALE_150);
+        add(hwnd, "BUTTON", "任务栏对齐守护", BS_GROUPBOX, 16, 82, 386, 66, 0);
+        add(hwnd, "BUTTON", "关闭", BS_AUTORADIOBUTTON | WS_GROUP.0 as i32, 34, 104, 80, 22, ID_ALIGN_OFF);
+        add(hwnd, "BUTTON", "提示", BS_AUTORADIOBUTTON, 124, 104, 80, 22, ID_ALIGN_PROMPT);
+        add(hwnd, "BUTTON", "自动修复", BS_AUTORADIOBUTTON, 214, 104, 110, 22, ID_ALIGN_AUTO);
 
-        add(hwnd, "BUTTON", "回收站图标缩放", BS_GROUPBOX, 16, 180, 386, 92, 0);
-        add(hwnd, "BUTTON", "0.8x", BS_AUTORADIOBUTTON | WS_GROUP.0 as i32, 34, 202, 80, 22, ID_ICONSCALE_80);
-        add(hwnd, "BUTTON", "1.0x", BS_AUTORADIOBUTTON, 124, 202, 80, 22, ID_ICONSCALE_100);
-        add(hwnd, "BUTTON", "1.2x", BS_AUTORADIOBUTTON, 214, 202, 80, 22, ID_ICONSCALE_120);
-        add(hwnd, "BUTTON", "1.5x", BS_AUTORADIOBUTTON, 304, 202, 80, 22, ID_ICONSCALE_150);
-
-        add(hwnd, "BUTTON", "任务栏对齐守护", BS_GROUPBOX, 16, 282, 386, 66, 0);
-        add(hwnd, "BUTTON", "关闭", BS_AUTORADIOBUTTON | WS_GROUP.0 as i32, 34, 304, 80, 22, ID_ALIGN_OFF);
-        add(hwnd, "BUTTON", "提示", BS_AUTORADIOBUTTON, 124, 304, 80, 22, ID_ALIGN_PROMPT);
-        add(hwnd, "BUTTON", "自动修复", BS_AUTORADIOBUTTON, 214, 304, 110, 22, ID_ALIGN_AUTO);
-
-        add(hwnd, "BUTTON", "导出诊断…", BS_PUSHBUTTON, 16, 360, 96, 28, ID_EXPORT_DIAG);
-        add(hwnd, "BUTTON", "打开回收站", BS_PUSHBUTTON, 118, 360, 96, 28, ID_OPEN_BIN);
-        add(hwnd, "BUTTON", "打开日志", BS_PUSHBUTTON, 220, 360, 84, 28, ID_OPEN_LOG);
-        add(hwnd, "BUTTON", "重启资源管理器", BS_PUSHBUTTON, 16, 394, 120, 28, ID_RESTART_EXPLORER);
-        add(hwnd, "BUTTON", "关闭", BS_PUSHBUTTON, 312, 394, 90, 28, ID_CLOSE);
+        add(hwnd, "BUTTON", "导出诊断…", BS_PUSHBUTTON, 16, 162, 96, 28, ID_EXPORT_DIAG);
+        add(hwnd, "BUTTON", "打开回收站", BS_PUSHBUTTON, 118, 162, 96, 28, ID_OPEN_BIN);
+        add(hwnd, "BUTTON", "打开日志", BS_PUSHBUTTON, 220, 162, 84, 28, ID_OPEN_LOG);
+        add(hwnd, "BUTTON", "重启资源管理器", BS_PUSHBUTTON, 16, 196, 120, 28, ID_RESTART_EXPLORER);
+        add(hwnd, "BUTTON", "关闭", BS_PUSHBUTTON, 312, 196, 90, 28, ID_CLOSE);
     }
     refresh(hwnd, &cfg);
 }
@@ -155,16 +141,6 @@ fn refresh(hwnd: HWND, cfg: &Config) {
     let get = |id: usize| unsafe { GetDlgItem(Some(hwnd), id as i32).unwrap_or_default() };
     check(get(ID_SHOW_BIN), cfg.show_recycle_bin);
     check(get(ID_AUTOSTART), crate::platform::startup::is_enabled());
-    let ts = (cfg.taskbar_scale * 100.0).round() as u32;
-    check(get(ID_TS_SCALE_80), ts == 80);
-    check(get(ID_TS_SCALE_100), ts == 100);
-    check(get(ID_TS_SCALE_125), ts == 125);
-    check(get(ID_TS_SCALE_150), ts == 150);
-    let ic = (cfg.icon_scale * 100.0).round() as u32;
-    check(get(ID_ICONSCALE_80), ic == 80);
-    check(get(ID_ICONSCALE_100), ic == 100);
-    check(get(ID_ICONSCALE_120), ic == 120);
-    check(get(ID_ICONSCALE_150), ic == 150);
     check(get(ID_ALIGN_OFF), cfg.align_guard == AlignGuard::Off);
     check(get(ID_ALIGN_PROMPT), cfg.align_guard == AlignGuard::Prompt);
     check(get(ID_ALIGN_AUTO), cfg.align_guard == AlignGuard::AutoFix);

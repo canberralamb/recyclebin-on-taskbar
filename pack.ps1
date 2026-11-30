@@ -3,10 +3,9 @@
 # ASCII only on purpose: Windows PowerShell 5.1 reads .ps1 as ANSI.
 #
 # Output:
-#   dist\better-taskbar-<version>\better-taskbar.exe
-#   dist\better-taskbar-<version>\tbhook.dll
-#   dist\better-taskbar-<version>\README.md
-#   dist\better-taskbar-<version>-x64.zip
+#   dist\recyclebin-on-taskbar-<version>\recyclebin-on-taskbar.exe
+#   dist\recyclebin-on-taskbar-<version>\README.md
+#   dist\recyclebin-on-taskbar-<version>-x64.zip
 param(
     [switch]$SkipBuild
 )
@@ -20,20 +19,19 @@ if (-not $SkipBuild) {
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed ($LASTEXITCODE)" }
 }
 
-$exe = Join-Path $target 'better-taskbar.exe'
-$dll = Join-Path $target 'tbhook.dll'
-foreach ($f in @($exe, $dll)) {
+$exe = Join-Path $target 'recyclebin-on-taskbar.exe'
+
+foreach ($f in @($exe)) {
     if (-not (Test-Path $f)) { throw "missing build artifact: $f" }
 }
 
 $version = (Get-Item $exe).VersionInfo.FileVersion
 if (-not $version) { $version = '0.1.0' }
-$name = "better-taskbar-$version"
+$name = "recyclebin-on-taskbar-$version"
 $out = Join-Path $root "dist\$name"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 
 Copy-Item $exe $out -Force
-Copy-Item $dll $out -Force
 $readme = Join-Path $root 'README.md'
 if (Test-Path $readme) { Copy-Item $readme $out -Force }
 $docs = Join-Path $root 'docs'

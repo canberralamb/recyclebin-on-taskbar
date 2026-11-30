@@ -27,7 +27,7 @@ fn menu_host() -> Option<HWND> {
     }
     unsafe {
         let hinst = windows::Win32::System::LibraryLoader::GetModuleHandleW(PCWSTR::null()).ok()?;
-        let cls = crate::util::w("BetterTaskbarMenuHost");
+        let cls = crate::util::w("RecycleBinOnTaskbarMenuHost");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(host_proc),
             hInstance: HINSTANCE(hinst.0),

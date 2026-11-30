@@ -1,4 +1,4 @@
-﻿//! 内置自检：用真实的 CF_HDROP 数据对象驱动生产删除链路（Phase 1 验收用）
+//! 内置自检：用真实的 CF_HDROP 数据对象驱动生产删除链路（Phase 1 验收用）
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::*;
@@ -14,7 +14,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::shell::{drop_target, recycle_state};
 use crate::util::{pcw, w};
 
-const MARKER: &[u8] = b"better-taskbar selftest payload";
+const MARKER: &[u8] = b"recyclebin-on-taskbar selftest payload";
 
 /// 供外部脚本构造同内容测试文件
 pub fn test_marker() -> &'static [u8] {
@@ -220,7 +220,7 @@ pub fn run_drop_selftest() {
 
 // ---------- 托盘菜单结构自检 ----------
 //
-// 用途：改菜单代码后跑 `better-taskbar.exe --selftest-tray-menu`，
+// 用途：改菜单代码后跑 `recyclebin-on-taskbar.exe --selftest-tray-menu`，
 // 直接打印菜单树，避免"忘了加菜单项/加错分支"这类回归
 // （历史上就出现过：用户看到的菜单里没有尺寸相关项）。
 
@@ -263,7 +263,6 @@ pub fn run_tray_menu_selftest() -> bool {
     let Some(menu) = crate::app::build_tray_menu(
         &cfg,
         crate::platform::startup::is_enabled(),
-        crate::hook_ctl::is_active(),
     ) else {
         crate::loge!("FAIL: build_tray_menu 返回 None");
         return false;
@@ -281,8 +280,6 @@ pub fn run_tray_menu_selftest() -> bool {
     let checks = [
         ("显示回收站图标", "功能1 开关"),
         ("任务栏对齐守护", "对齐守护"),
-        ("任务栏尺寸", "Phase 3b 任务栏尺寸"),
-        ("回收站图标缩放", "Phase 3 图标缩放"),
         ("打开回收站", "常用命令"),
     ];
     let mut ok = true;

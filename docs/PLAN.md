@@ -1,4 +1,4 @@
-# better-taskbar 技术方案与实施路线
+# recyclebin-on-taskbar 技术方案与实施路线
 
 > 目标系统：Windows 11 24H2 (build 26100, 家庭中文版) · 目标定位：便携式托盘常驻小工具（非浏览器/编辑器插件）
 >
@@ -11,7 +11,7 @@
 
 | 项 | 决策 |
 |---|---|
-| 形态 | 单进程、常驻托盘的 Win32 原生应用（`better-taskbar.exe`），无需管理员权限、无需安装 |
+| 形态 | 单进程、常驻托盘的 Win32 原生应用（`recyclebin-on-taskbar.exe`），无需管理员权限、无需安装 |
 | 语言 / 构建 | **Rust + 微软官方 `windows` / `windows-sys` crate**，`cargo` 构建，`crt-static`，LTO + strip → 单个 ≈ 1–3 MB 的 exe |
 | 第三方依赖 | 仅微软官方 binding crate（编译期生成，无运行时）；其余全部为系统 API（Win32 / Shell COM / WIC / UIAutomation） |
 | 核心手法 | **进程外叠加层（overlay layered window）**，不注入 explorer.exe、不改任务栏代码 |
@@ -110,7 +110,7 @@ scale(i) = 1 + (maxScale - 1) * exp(-((x_i - cursorX)^2) / (2σ²))
 
 ```toml
 [package]
-name = "better-taskbar"
+name = "recyclebin-on-taskbar"
 edition = "2021"
 rust-version = "1.80"
 
@@ -156,7 +156,7 @@ strip = true
 ### 4.1 进程与窗口模型
 
 ```
-better-taskbar.exe
+recyclebin-on-taskbar.exe
  └─ 主线程（STA，消息循环）
      ├─ 隐藏 message-only 窗口 MsgWnd  ← 托盘回调 / TaskbarCreated / WM_TIMER / 配置变更
      ├─ 分层窗口 OverlayBin   （回收站：尺寸 = 图标本体，如 40×40）
@@ -184,7 +184,7 @@ better-taskbar.exe
 ### 4.3 目录结构
 
 ```
-better-taskbar/
+recyclebin-on-taskbar/
 ├─ Cargo.toml / Cargo.lock
 ├─ build.rs                          嵌入 manifest、图标、版本信息（embed-resource）
 ├─ src/
@@ -320,42 +320,27 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 5. 极端情况（外部每 200 ms 抢一次 topmost 持续 10 s）实测可见率 100 %，期间 CPU 1.09 % 单核——属于人为构造的对抗场景，真实 TTB 不会这样。
 
 ### 6.10 健壮性
-- 单实例：`CreateMutexW(L"Global\\BetterTaskbar.Single")`。
+- 单实例：`CreateMutexW(L"Global\\RecycleBinOnTaskbar.Single")`。
 - 全屏 / 自动隐藏：`SHQueryUserNotificationState()` == `QUNS_RUNNING_D3D_FULL_SCREEN` 或前台窗口覆盖屏幕 → 隐藏叠加层；任务栏收起 → 隐藏或贴边。
-- 崩溃兜底：`SetUnhandledExceptionFilter` 记 minidump 到 `%LOCALAPPDATA%\BetterTaskbar\`；退出前清理分层窗口与托盘图标（防"幽灵图标"）。
+- 崩溃兜底：`SetUnhandledExceptionFilter` 记 minidump 到 `%LOCALAPPDATA%\RecycleBinOnTaskbar\`；退出前清理分层窗口与托盘图标（防"幽灵图标"）。
 - 主题：`RegNotify` 监听 `SystemUsesLightTheme` / `AccentColor`（影响悬停高亮）。
 - 安全：主程序不注入、不 hook、不需管理员 → 低 AV 误报；不联网（更新检查默认关闭）。注入只发生在 Phase 3b 的可选 hook 中，且由主程序自己注入、自己卸载（见 §6.11）。
 
-### 6.11 任务栏本体尺寸：自研注入 hook（Phase 3b）
+### 6.11 任务栏本体尺寸：已取消（原设计方案存档）
 
-~~原计划做成独立分发的 Windhawk mod~~ → **已改为方案 B：主程序自注入 DLL**。
-原因：本机（也代表"便携 exe + 无需管理员"的发布前提）装不了 Windhawk——它需要安装服务并提权。
-注入能力本身已验证：非管理员可注入 explore、可卸载、无残留（见 [PHASE3B.md](./PHASE3B.md) §7）。
+本节记录曾经采用、后来**被撤销**的方案，避免以后重复踩坑：
 
-技术路线也已修正：**不试图用公开 WinRT API 接管 XAML 树**（任务栏是 XAML 岛，
-没有 `Window`，`FocusManager` 也拿不到根元素，实测见 PHASE3B §7），
-改为**符号级 hook**——从 Microsoft 公开符号服务器取 `Taskbar.View.pdb`，
-用纯 Rust 的 `pdb` crate 解析出 `TaskbarConfiguration::GetFrameSize` /
-`GetIconHeightInViewPixels` 的 RVA，再在 explorer 里改返回值（可行性已实测，见 PHASE3B §8）。
+1. `TaskbarSi`（小/中/大）：Windows 11 已不读取该值，实测 26100 恒 48 px。
+2. 公开 WinRT 接管 XAML：任务栏是 XAML **岛**（没有 `Window`），
+   `FocusManager` 也拿不到根元素，此路不通（已实测否证）。
+3. 符号级 inline hook：注入 `tbhook.dll` 到 explorer，按 PDB 解析出的 RVA
+   patch `Taskbar.View.dll` 的 `GetFrameSize` / `GetIconHeightInViewPixels`
+   让它们返回 `48 × dpi/96 × 倍率`。技术上跑通（0.8×–1.5× 连续生效、
+   可安全卸载、未知 build 可联网解析 PDB 符号），但**观感不佳**：
+   只改布局函数，图标/间距/指示条不会整体按比例变得更协调。
 
-| 项 | 设计 |
-|---|---|
-| 形态 | 主程序内的 `tbhook`（cdylib）+ 注入器，目标进程 `explorer.exe`，产物随主程序一起发布 |
-| 职责 | 改 `GetFrameSize` / `GetIconHeightInViewPixels` 的返回值，实现连续尺寸（0.8×–1.6×） |
-| 参考实现 | 社区已有 *Taskbar height and icon size*（仅 Win11）作为**行为**基线；其代码 GPL-3.0，本项目**不复制其代码**，仅复用其公开的技术事实与符号名 |
-| 符号解析 | 主程序负责（HTTP 下 PDB + `pdb` 解析 + 按版本缓存 RVA），注入的 DLL 里没有网络/PDB 代码 |
-| 与主程序交互 | 不直接 IPC：配置写 `HKCU\Software\BetterTaskbar\Mod`（高度/图标倍数），DLL 读它；主程序的 `TaskbarWatcher` 通过几何校正自动跟随新高度 |
-| 与 TranslucentTB | 二者层次不同（TTB 改 backdrop，hook 改布局计算），预期共存；Phase 3b 验收必须实测"TTB 动态模式切换时 hook 是否被绕开" |
-| 失效策略 | 符号解析失败 / RVA 缓存与模块版本不符 → 直接 no-op，不 patch 内存，不影响任务栏正常显示 |
-| 风险边界 | Win 累积更新改变目标函数 → hook 失效，但主程序的回收站与尺寸菜单完全不受影响 |
-
-> **状态（2026-11-30）**：已在本机跑通——注入 `tbhook.dll` 后改 `Taskbar.View.dll` 的
-> `GetFrameSize` / `GetIconHeightInViewPixels` 返回值，任务栏 48 → 60/72/38 px 实测生效，
-> 卸载后自动恢复 48 px 且 explorer 不崩。剩余工作见 [PHASE3B.md](./PHASE3B.md) §10.4
-> （最主要一条：未知 Windows build 的 RVA 需要联网解析 PDB）。
-
----
-
+**结论**：产品收窄为「回收站放到任务栏」，上述代码与注入链路已从仓库移除
+（历史实现见提交 `ac884e1`、`a2b6a11`）。
 ## 7. 风险登记
 
 | # | 风险 | 影响 | 概率 | 缓解 |
@@ -417,34 +402,27 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
    `ICoreWindow = 79b9d5f2-…` 穷举验证过），需要额外装 Windows SDK 才能继续，
    且每次 Windows 累积更新都可能失效。
 
-### Phase 3 · 尺寸调节（✅ 已完成：3a + 3b）
-- 3a（主程序内）：`TaskbarSi` 三档 + 自绘元素独立缩放。
-  - ✅ **自绘元素缩放已完成**：托盘菜单「回收站图标缩放」0.8× / 1.0× / 1.2× / 1.5×，
-    即时生效（改内存配置后 `relayout_all`，不需要重启）。实测 100 %→150 % 图标与叠加层同步放大。
-  - ❌ **`TaskbarSi` 在 Windows 11 上无效**（R2 风险已兑现）。实测 build 26100：
-    设 0 / 1 / 2 后分别重启 explorer，`Shell_TrayWnd` 恒为 `2560x48 @ (0,1392)`。
-    Windows 11 移除了"小任务栏"选项，该注册表值不再被读取。
-    处理：主程序仍保留该能力（Win10 上可用，用 `CurrentBuild < 22000` 判断），
-    Win11 上菜单项置灰并如实标注「Windows 11 已移除该设置」，不假装能用。
-- 3b（自注入 hook，必做）：✅ **已完成**。
-  路线：符号级 inline hook —— 注入 `tbhook.dll`，改 `Taskbar.View.dll` 里
-  `GetFrameSize` / `GetIconHeightInViewPixels` 的返回值（`48 × dpi/96 × 倍率`）。
-  符号解析走 hybrid：内置偏移表 → 注册表缓存 → 联网下载 PDB 解析
-  （实测 42 MB / 11 秒）。实现细节与安全规则见 [PHASE3B.md](./PHASE3B.md) §10，
-  收尾与验证记录见 [PHASE4.md](./PHASE4.md)。
+### Phase 3 · 尺寸调节（❌ 已取消，代码已移除）
 
-**验收**：自绘元素缩放即时生效且不影响系统缩放（✅）；任务栏倍率 0.8–1.5 连续生效（✅ 48→60/72/38 px）；
-退出程序后任务栏恢复原状且 explorer 无 DLL 残留（✅）；与 TTB 同开无异常（⚠️ 需用户端确认）。
+实现过、验证过、最终**决定不做**：
 
-### Phase 4 · 打磨与发布（✅ 本轮完成，见 [PHASE4.md](./PHASE4.md)）
+- 自绘元素缩放（回收站图标 0.8×–1.5×）：能用，但用户反馈整体收益低。
+- 任务栏本体尺寸：`TaskbarSi` 在 Windows 11 已失效（实测 26100 恒 48 px）；
+  改为向 explorer 注入 DLL、hook `Taskbar.View.dll` 的
+  `GetFrameSize` / `GetIconHeightInViewPixels` 改返回值，技术上跑通
+  （0.8×–1.5× 连续生效、可安全卸载、未知 build 可联网解析 PDB 符号），
+  但**实际观感依旧很差**：只改布局函数，图标、间距、指示条并不会整体按比例变好。
+- 结论（用户决定）：把产品收窄到「回收站放在任务栏」这一件事，
+  **全部尺寸调节相关代码（含注入 DLL 与符号解析）已从仓库移除**，
+  历史实现见 git 提交 `ac884e1` / `a2b6a11`。
+- 与 TranslucentTB 的共存因此变成纯外挂窗口方案，天然互不干扰。
 
-已交付：设置窗口（原生 Win32）、诊断导出、开机自启、便携版打包（`pack.ps1` → `dist/`）、README。
-未做（已明确留作后续）：中英双语、代码签名、完整 24 h soak test。
+### Phase 4 · 打磨与发布（✅ 已完成，见 [PHASE4.md](./PHASE4.md)）
 
-**总工期预估**：约 4–5 周（含 3b）。
+设置窗口（原生 Win32）、诊断导出、开机自启、便携版打包（`pack.ps1` → `dist/`）、README。
 
----
-
+**验收**：便携包解压即用；设置窗口可改所有开关；退出程序不残留；
+诊断文件可直接发出定位问题。
 ## 9. 决策记录
 
 | # | 决策 | 结论 |
