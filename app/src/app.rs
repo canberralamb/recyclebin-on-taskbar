@@ -48,6 +48,7 @@ const ID_MAGNIFY_140: usize = 141;
 const ID_MAGNIFY_160: usize = 142;
 const ID_MAGNIFY_180: usize = 143;
 const ID_MAGNIFY_200: usize = 144;
+const ID_DOCK_FULL_TOGGLE: usize = 145;
 const ID_OPEN_BIN: usize = 120;
 const ID_RESTART_EXPLORER: usize = 121;
 const ID_OPEN_LOG: usize = 122;
@@ -447,6 +448,16 @@ impl App {
                 );
             }
             menu_add(hmenu, MF_POPUP, mag_sub.0 as usize, "放大倍数");
+            menu_add(
+                hmenu,
+                if cfg.dock_full {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING | MF_UNCHECKED
+                },
+                ID_DOCK_FULL_TOGGLE,
+                "完整 Dock（图标推开）",
+            );
 
             menu_add(hmenu, MF_SEPARATOR, 0, "");
             menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
@@ -523,6 +534,17 @@ impl App {
                 ) {
                     ops::restart_explorer();
                 }
+            }
+            ID_DOCK_FULL_TOGGLE => {
+                let mut cfg = self.cfg.borrow_mut();
+                cfg.dock_full = !cfg.dock_full;
+                cfg.save();
+                let on = cfg.dock_full;
+                drop(cfg);
+                for d in self.docks.values_mut() {
+                    d.set_full_dock(on);
+                }
+                crate::logi!("完整 Dock 模式: {on}");
             }
             ID_OPEN_BIN => ops::open_recycle_bin(),
             ID_MAGNIFY_TOGGLE => {

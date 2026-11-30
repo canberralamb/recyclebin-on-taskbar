@@ -51,6 +51,8 @@ pub struct Config {
     pub magnify_enabled: bool,
     /// 放大倍数（百分比，140–200）
     pub magnify_scale_percent: u32,
+    /// 完整 Dock 模式：抹平图标带后重绘全部图标，从而允许 macOS 式大幅位移
+    pub dock_full: bool,
 }
 
 impl Default for Config {
@@ -62,6 +64,7 @@ impl Default for Config {
             align_prompt_cooldown_secs: 600,
             magnify_enabled: true,
             magnify_scale_percent: 160,
+            dock_full: true,
         }
     }
 }
@@ -86,6 +89,9 @@ impl Config {
         }
         if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "MagnifyScalePercent") {
             c.magnify_scale_percent = v.clamp(120, 200);
+        }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "DockFull") {
+            c.dock_full = v != 0;
         }
         c
     }
@@ -132,6 +138,7 @@ impl Config {
             "MagnifyScalePercent",
             self.magnify_scale_percent,
         );
+        let _ = reg_set_u32(HKEY_CURRENT_USER, CFG_KEY, "DockFull", self.dock_full as u32);
     }
 }
 

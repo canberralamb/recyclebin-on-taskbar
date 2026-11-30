@@ -65,6 +65,10 @@ pub struct Dock {
     icons: Vec<Option<IconImage>>,
     springs: Vec<Spring>,
     strip: Option<Strip>,
+    /// 预先把"图标与悬停高亮已被背景抹平"的任务栏切片算好。
+    /// 它只依赖截图与按钮坐标（与光标无关），所以只需在快照更新时算一次；
+    /// 每帧直接整行 memcpy，避免逐像素插值把动画开销顶到十几 %。
+    erased: Option<Strip>,
     last_snapshot: Option<Instant>,
     watcher: Option<StructureWatcher>,
     last_frame: Option<Instant>,
@@ -271,6 +275,10 @@ impl Dock {
                 crate::logw!("UIA 结构事件订阅失败，改为每次进入任务栏重新枚举");
             }
 
+            let full_dock = std::env::var_os(FULL_DOCK_ENV)
+                .map(|v| v != std::ffi::OsString::from("0"))
+                .unwrap_or_else(|| cfg.borrow().dock_full);
+
             Ok(Box::new(Dock {
                 hwnd,
                 taskbar,
@@ -280,6 +288,7 @@ impl Dock {
                 icons: Vec::new(),
                 springs: Vec::new(),
                 strip: None,
+                erased: None,
                 last_snapshot: None,
                 watcher,
                 last_frame: None,
@@ -289,7 +298,8 @@ impl Dock {
                 suppressed: false,
                 last_enum_ms: 0.0,
                 anchor_x: taskbar.appbar.left + (taskbar.appbar.right - taskbar.appbar.left) / 2,
-                full_dock: std::env::var_os(FULL_DOCK_ENV).is_some(),
+                // 现在由配置（托盘菜单）控制；环境变量仅作调试覆盖
+                full_dock,
                 icon_cache: std::collections::HashMap::new(),
                 cache_px: 64,
             }))
@@ -402,6 +412,8 @@ impl Dock {
                     .collect();
                 self.icon_cache = cache;
                 self.icons = icons;
+                // 快照变了就重算"抹平后的切片"（只依赖截图与按钮坐标，与光标无关）
+                self.erased = None;
                 // 图标已缓存在本地，AppsFolder 的 IShellItem 映射不再需要，
                 // 及早释放能显著降低常驻内存（每个 IShellItem 都会拖住一批 shell 对象）
                 crate::shell::icon_source::release_appsfolder_cache();
@@ -477,8 +489,10 @@ impl Dock {
         let top = bar.top - above;
 
         let spacing = self.spacing();
-        // 宽度要能容纳：±4 个按钮的放大 + 累积位移 + 图标外扩
-        let width = (spacing * 11).max((380.0 * dpi_scale) as i32);
+        // 宽度要能容纳：±4 个按钮的放大 + 累积位移 + 图标外扩。
+        // 完整模式下位移可以累积得更大，窗口也要相应加宽，否则移位图标会被裁掉。
+        let slots = if self.full_dock { 15.0f32 } else { 11.0f32 };
+        let width = ((spacing as f32 * slots) as i32).max((380.0 * dpi_scale) as i32);
         let half = width / 2;
 
         // 稳定性：光标离开锚点中心 ±width/4 才重新锚定，且量化到 spacing
@@ -592,95 +606,154 @@ impl Dock {
         out
     }
 
-    /// 用任务栏背景把**图标所在的那条横带**整段抹平，从而彻底摆脱
-    /// "放大图标必须盖住自己原位"的约束——这是能做出 macOS 式大幅位移的前提。
-    ///
-    /// 采样方式：图标只占按钮中间 24 px，上方 12 px 与下方（指示条之上）都是纯背景。
-    /// 按列取上下两条带各自求均值，再垂直线性插值填充，能同时适配横向渐变（TTB 模糊）
-    /// 与纵向渐变（亚克力）。指示条在更下方，不在填充范围内，因此保持原生绘制。
-    fn paint_icon_band(
-        &self,
+    /// 预计算"图标与悬停高亮已被背景抹平"的切片。只依赖截图与按钮坐标，与光标无关，
+    /// 因此每个快照只算一次。
+    fn build_erased(&self, base_icon: i32, base_bottom: i32) -> Option<Strip> {
+        let strip = self.strip.as_ref()?;
+        let bar = self.taskbar.rect;
+        let mut bgra = strip.bgra.clone();
+
+        // 实测（26100，按钮 44×48 at y=1392..1440）：
+        //   行 0 是更亮的**顶边框**，必须保持原生；行 4 是内描边，不能当背景参考
+        //   行 36..39 是图标下方干净背景；行 40..42 是运行指示条，必须保持原生
+        let y0 = (bar.top + 1 - strip.top).max(0);
+        let y1 = (base_bottom + 4 - strip.top).min(strip.h);
+        let top_rows = (bar.top + 2, bar.top + 4);
+        let bot_rows = (base_bottom, base_bottom + 3);
+
+        for btn in &self.buttons {
+            let x0 = (btn.rect.left + 3 - strip.left).max(0);
+            let x1 = (btn.rect.right - 3 - strip.left).min(strip.w);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            // 任务栏两端是圆角，直角补丁会把圆角外的透明区涂成背景色；端部按钮直接跳过
+            if btn.rect.left < bar.left + 10 || btn.rect.right > bar.right - 10 {
+                continue;
+            }
+            for wx in x0..x1 {
+                let margin = |wy0: i32, wy1: i32| -> Option<[f32; 3]> {
+                    let mut acc = [0f32; 3];
+                    let mut n = 0f32;
+                    for wy in wy0..=wy1 {
+                        let sy = wy - strip.top;
+                        if sy < 0 || sy >= strip.h {
+                            continue;
+                        }
+                        let p = ((sy * strip.w + wx) * 4) as usize;
+                        acc[0] += strip.bgra[p] as f32;
+                        acc[1] += strip.bgra[p + 1] as f32;
+                        acc[2] += strip.bgra[p + 2] as f32;
+                        n += 1.0;
+                    }
+                    (n > 0.0).then(|| [acc[0] / n, acc[1] / n, acc[2] / n])
+                };
+                let (Some(a), Some(b)) = (margin(top_rows.0, top_rows.1), margin(bot_rows.0, bot_rows.1))
+                else {
+                    continue;
+                };
+                for row in y0..y1 {
+                    let t = ((row - y0) as f32 / (y1 - y0) as f32).clamp(0.0, 1.0);
+                    let p = ((row * strip.w + wx) * 4) as usize;
+                    for c in 0..3 {
+                        bgra[p + c] = (a[c] + (b[c] - a[c]) * t).round().clamp(0.0, 255.0) as u8;
+                    }
+                    bgra[p + 3] = 255;
+                }
+            }
+        }
+        let _ = base_icon;
+        Some(Strip {
+            bgra,
+            w: strip.w,
+            h: strip.h,
+            left: strip.left,
+            top: strip.top,
+        })
+    }
+
+    /// 把预计算好的背景按按钮整行拷进画布（极快，替代逐像素插值）。
+    /// 返回需要重绘的按钮下标：位移后跑出窗口的按钮**既不抹平也不重绘**，
+    /// 让原生图标原样留着，避免"抹平了却没画"造成的空洞。
+    fn blit_button_patches(
+        &mut self,
         surface: &mut Surface,
         left: i32,
         top: i32,
         width: i32,
         base_icon: i32,
         base_bottom: i32,
-    ) -> bool {
-        let Some(strip) = self.strip.as_ref() else {
-            return false;
-        };
-        let band_top = base_bottom - base_icon - 4; // 略高一点，盖住放大图标的原始占位
-        let band_bottom = base_bottom + 1;
-        if band_bottom <= band_top {
-            return false;
+        push: &[f32],
+    ) -> Vec<usize> {
+        if self.erased.is_none() {
+            self.erased = self.build_erased(base_icon, base_bottom);
         }
-
-        // 采样行的世界坐标：按钮顶边 +2..+8（纯背景），以及底边 -10..-6（指示条之上）
+        let Some(erased) = self.erased.as_ref() else {
+            return Vec::new();
+        };
         let bar = self.taskbar.rect;
-        let top_y = [bar.top + 2, bar.top + 8];
-        let bot_y = [bar.bottom - 10, bar.bottom - 6];
-
-        let mut col_top = vec![[0f32; 3]; width.max(1) as usize];
-        let mut col_bot = vec![[0f32; 3]; width.max(1) as usize];
-        let mut col_n = vec![0f32; width.max(1) as usize];
-
-        let sample = |world_y0: i32, world_y1: i32, out: &mut Vec<[f32; 3]>, n: &mut Vec<f32>| {
-            for wxp in left..left + width {
-                let sx = wxp - strip.left;
-                if sx < 0 || sx >= strip.w {
+        let y0 = bar.top + 1;
+        let y1 = base_bottom + 4;
+        let mut keep = Vec::new();
+        // 行内切片直接写，避免每像素函数调用
+        for (i, btn) in self.buttons.iter().enumerate() {
+            let base = base_icon as f32;
+            let draw = (base * self.springs[i].value).round() as i32;
+            let cx = (btn.rect.left + btn.rect.right) as f32 / 2.0 + push[i];
+            let half = draw as f32 / 2.0;
+            if draw <= 0
+                || cx - half < (left + 2) as f32
+                || cx + half > (left + width - 2) as f32
+            {
+                continue;
+            }
+            if btn.rect.left < bar.left + 10 || btn.rect.right > bar.right - 10 {
+                continue;
+            }
+            // 没位移也没放大的按钮保持原生，既不抹平也不重绘。
+            // 这条是性能关键：稳态下只有光标附近几个图标在动，
+            // 否则每帧都要重绘整条 Dock（实测动画开销会从 ~3 % 涨到 ~12 %）。
+            if push[i].abs() < 0.5 && self.springs[i].value <= 1.001 {
+                continue;
+            }
+            keep.push(i);
+            let x0 = (btn.rect.left + 3).max(left);
+            let x1 = (btn.rect.right - 3).min(left + width);
+            if x1 <= x0 {
+                continue;
+            }
+            for row in y0..y1 {
+                let dy = row - top;
+                if dy < 0 || dy >= surface.h {
                     continue;
                 }
-                let mut acc = [0f32; 3];
-                let mut cnt = 0f32;
-                for wy in world_y0..=world_y1 {
-                    let sy = wy - strip.top;
-                    if sy < 0 || sy >= strip.h {
+                for wx in x0..x1 {
+                    let dx = wx - left;
+                    if dx < 0 || dx >= surface.w {
                         continue;
                     }
-                    let i = ((sy * strip.w + sx) * 4) as usize;
-                    // strip 是预乘 BGRA
-                    acc[0] += strip.bgra[i] as f32;
-                    acc[1] += strip.bgra[i + 1] as f32;
-                    acc[2] += strip.bgra[i + 2] as f32;
-                    cnt += 1.0;
+                    let sx = wx - erased.left;
+                    let sy = row - erased.top;
+                    if sx < 0 || sx >= erased.w || sy < 0 || sy >= erased.h {
+                        continue;
+                    }
+                    let si = ((sy * erased.w + sx) * 4) as usize;
+                    let di = ((dy * surface.w + dx) * 4) as usize;
+                    surface.pixels[di..di + 4].copy_from_slice(&erased.bgra[si..si + 4]);
                 }
-                if cnt > 0.0 {
-                    let idx = (wxp - left) as usize;
-                    out[idx] = [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt];
-                    n[idx] += 1.0;
-                }
-            }
-        };
-        sample(top_y[0], top_y[1], &mut col_top, &mut col_n);
-        sample(bot_y[0], bot_y[1], &mut col_bot, &mut col_n);
-
-        let mut filled = false;
-        for row in band_top..band_bottom {
-            let t = ((row - band_top) as f32 / (band_bottom - band_top).max(1) as f32).clamp(0.0, 1.0);
-            for wxp in left..left + width {
-                let idx = (wxp - left) as usize;
-                if col_n[idx] < 1.0 {
-                    continue;
-                }
-                let a = col_top[idx];
-                let b = col_bot[idx];
-                let px = [
-                    (a[0] + (b[0] - a[0]) * t).round().clamp(0.0, 255.0) as u8,
-                    (a[1] + (b[1] - a[1]) * t).round().clamp(0.0, 255.0) as u8,
-                    (a[2] + (b[2] - a[2]) * t).round().clamp(0.0, 255.0) as u8,
-                ];
-                surface.fill_rect(
-                    wxp - left,
-                    row - top,
-                    1,
-                    1,
-                    [px[0], px[1], px[2], 255],
-                );
-                filled = true;
             }
         }
-        filled
+        keep
+    }
+
+    /// 运行时切换完整 Dock 模式（切换后几何/窗口宽度都会变，强制重绘一次）
+    pub fn set_full_dock(&mut self, on: bool) {
+        if self.full_dock == on {
+            return;
+        }
+        self.full_dock = on;
+        self.hide();
+        self.invalidate();
     }
 
     /// 推进一帧；返回是否还需要下一帧
@@ -817,11 +890,19 @@ impl Dock {
         surface.clear();
 
         if let Some(push) = full_push {
-            // 完整模式：先把图标带整段抹平（隐藏所有原生图标），再按新的布局重绘**全部**图标。
-            // 这样就摆脱了"放大图标必须盖住自己原位"的约束，可以做出真正的 macOS 式推开。
-            self.paint_icon_band(&mut surface, left, top, width, base_icon, base_bottom);
-            for (i, slot) in self.icons.iter().enumerate() {
-                let Some(icon) = slot else { continue };
+            // 完整模式：先按按钮抹平图标 + 原生悬停高亮，再按新布局重绘这些按钮的图标。
+            // 指示条不在覆盖范围内，仍是原生绘制。
+            let keep = self.blit_button_patches(
+                &mut surface,
+                left,
+                top,
+                width,
+                base_icon,
+                base_bottom,
+                &push,
+            );
+            for i in keep {
+                let Some(Some(icon)) = self.icons.get(i) else { continue };
                 let scale = self.springs[i].value;
                 let draw = ((base_icon as f32) * scale).round() as i32;
                 if draw <= 0 {
