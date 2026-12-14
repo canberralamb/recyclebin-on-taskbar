@@ -321,7 +321,7 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 
 ### 6.10 健壮性
 - 单实例：`CreateMutexW(L"Global\\RecycleBinOnTaskbar.Single")`。
-- 全屏 / 自动隐藏：`SHQueryUserNotificationState()` == `QUNS_RUNNING_D3D_FULL_SCREEN` 或前台窗口覆盖屏幕 → 隐藏叠加层；任务栏收起 → 隐藏或贴边。
+- 全屏 / 自动隐藏：全屏窗口（含无边框全屏游戏）盖住任务栏时隐藏叠加层，详见 §6.12；任务栏收起 → 隐藏或贴边。
 - 崩溃兜底：`SetUnhandledExceptionFilter` 记 minidump 到 `%LOCALAPPDATA%\RecycleBinOnTaskbar\`；退出前清理分层窗口与托盘图标（防"幽灵图标"）。
 - 主题：`RegNotify` 监听 `SystemUsesLightTheme` / `AccentColor`（影响悬停高亮）。
 - 安全：主程序不注入、不 hook、不需管理员 → 低 AV 误报；不联网（更新检查默认关闭）。注入只发生在 Phase 3b 的可选 hook 中，且由主程序自己注入、自己卸载（见 §6.11）。
@@ -341,6 +341,36 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 
 **结论**：产品收窄为「回收站放到任务栏」，上述代码与注入链路已从仓库移除
 （历史实现见提交 `ac884e1`、`a2b6a11`）。
+
+### 6.12 全屏窗口自动隐藏（2026-12-14 修复）
+
+**问题**：开启无边框全屏程序（游戏、全屏视频等）时，任务栏被盖住，但叠加层是
+`WS_EX_TOPMOST`，回收站图标仍悬浮在屏幕左下角。
+
+**判定**（`app/src/platform/fullscreen.rs`，每 250 ms 巡检一次，按每个任务栏所在显示器分别判断）：
+
+1. **独占全屏**：`SHQueryUserNotificationState()` == `QUNS_RUNNING_D3D_FULL_SCREEN`，
+   且前台窗口矩形覆盖该显示器 → 隐藏。
+2. **无边框全屏**：任务栏窗口通常仍在原位，只是被前台窗口盖住。对任务栏中心点做
+   `WindowFromPoint` 命中测试；若命中的顶层窗口不是任务栏 / 桌面 / 本进程，
+   且该窗口矩形覆盖整个显示器 → 隐藏。
+
+**为什么不会误隐藏**：任务栏本身是 topmost，正常使用时任务栏中心点一定命中任务栏；
+普通最大化窗口只覆盖工作区（不含任务栏），矩形覆盖不到整个显示器；开始菜单、
+任务视图等 shell UI 与任务栏同属 explorer 进程，会被排除。多显示器下只隐藏
+被全屏窗口覆盖的那块屏幕的图标。
+
+**恢复**：全屏窗口关闭 / 退出后，下一轮巡检自动重新显示，无需重启程序。
+
+**实测**（debug 与 release 各跑一遍，脚本构造无边框全屏 topmost 窗口）：
+
+| 场景 | 叠加层可见 |
+|---|---|
+| 正常桌面 | ✅ 可见 |
+| 无边框全屏 topmost 窗口 | ✅ 已隐藏 |
+| 全屏窗口关闭后 | ✅ 恢复可见 |
+| 普通最大化窗口 | ✅ 保持可见（无误隐藏） |
+
 ## 7. 风险登记
 
 | # | 风险 | 影响 | 概率 | 缓解 |

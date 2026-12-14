@@ -45,6 +45,7 @@ pub struct Overlay {
     drop_target: Option<IDropTarget>,
     shown: bool,
     suppressed: bool,
+    fullscreen_hidden: bool,
     key_left: bool,
     key_right: bool,
     menu_open: bool,
@@ -191,6 +192,7 @@ impl Overlay {
                 drop_target: None,
                 shown: false,
                 suppressed: false,
+                fullscreen_hidden: false,
                 key_left: false,
                 key_right: false,
                 menu_open: false,
@@ -254,12 +256,28 @@ impl Overlay {
 
     pub fn reload_config_visibility(&mut self) {
         let show = self.cfg.borrow().show_recycle_bin;
-        self.set_shown(show && !self.taskbar.hidden && !self.suppressed);
+        self.set_shown(
+            show && !self.taskbar.hidden && !self.suppressed && !self.fullscreen_hidden,
+        );
     }
 
     /// 任务栏靠左对齐时抑制显示（避免盖住开始按钮）
     pub fn set_suppressed(&mut self, suppressed: bool) {
         self.suppressed = suppressed;
+        self.reload_config_visibility();
+    }
+
+    /// 前台全屏窗口盖住任务栏时隐藏叠加层（否则图标会悬浮在全屏窗口左下角）
+    pub fn set_fullscreen_hidden(&mut self, hidden: bool) {
+        if hidden == self.fullscreen_hidden {
+            return;
+        }
+        self.fullscreen_hidden = hidden;
+        if hidden {
+            crate::logi!("检测到全屏窗口，隐藏任务栏叠加层");
+        } else {
+            crate::logi!("全屏窗口结束，恢复任务栏叠加层");
+        }
         self.reload_config_visibility();
     }
 
@@ -454,6 +472,12 @@ impl Overlay {
             return;
         }
         self.shown = show;
+        if !show {
+            // 隐藏期间不保留任何交互态，避免恢复时残留悬停/按下高亮
+            self.hover = false;
+            self.pressed = false;
+            self.drop_hover = false;
+        }
         unsafe {
             if show {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -501,7 +525,10 @@ impl Overlay {
             );
         }
 
-        let visible = self.cfg.borrow().show_recycle_bin && !self.taskbar.hidden && !self.suppressed;
+        let visible = self.cfg.borrow().show_recycle_bin
+            && !self.taskbar.hidden
+            && !self.suppressed
+            && !self.fullscreen_hidden;
         self.set_shown(visible);
         if visible {
             self.render();

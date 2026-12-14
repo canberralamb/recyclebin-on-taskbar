@@ -16,7 +16,7 @@ use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVE
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, AlignGuard, Config};
-use crate::platform::{startup, taskbar};
+use crate::platform::{fullscreen, startup, taskbar};
 use crate::shell::{ops, recycle_state};
 use crate::tray::Tray;
 use crate::ui::recycle_overlay::{Overlay, WM_RELAYOUT};
@@ -243,6 +243,16 @@ impl App {
         } else {
             for ov in self.overlays.values_mut() {
                 ov.refresh_geometry();
+            }
+        }
+
+        // 全屏窗口（无边框全屏游戏等）会盖住任务栏：按显示器隐藏叠加层，
+        // 否则图标会悬浮在全屏窗口左下角。全屏结束后自动恢复。
+        let guard = fullscreen::FullscreenGuard::detect();
+        for ov in self.overlays.values_mut() {
+            let hide = guard.hides(&ov.taskbar);
+            ov.set_fullscreen_hidden(hide);
+            if !full {
                 ov.update_hover_from_cursor();
                 ov.ensure_on_top();
             }
