@@ -1,6 +1,6 @@
 [package]
 name = "recyclebin-on-taskbar"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Recycle bin pinned to the left edge of the Windows 11 taskbar"
 
