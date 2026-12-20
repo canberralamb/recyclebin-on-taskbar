@@ -1,4 +1,7 @@
 //! 颜色主题（跟随系统深浅色 + 强调色）
+//!
+//! 悬停/按下底板的颜色取自 Windows 11 24H2 `Taskbar.View.dll` 的
+//! `ShellTaskbarItemFillColor*` 资源（见 `docs/PHASE5.md`）。
 
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 
@@ -7,15 +10,10 @@ use crate::util::reg_u32;
 #[derive(Clone, Copy, Debug)]
 pub struct Theme {
     pub dark: bool,
-    /// 悬停高亮（预乘 BGRA）
-    pub hover_bg: [u8; 4],
-    /// 拖放悬停高亮（预乘 BGRA）
-    pub drop_bg: [u8; 4],
-    /// 按下高亮（预乘 BGRA）
-    pub press_bg: [u8; 4],
     pub accent: [u8; 3],
 }
 
+/// 直通 RGB + alpha → 预乘 BGRA
 fn premul(rgb: [u8; 3], alpha: u8) -> [u8; 4] {
     let a = alpha as u32;
     [
@@ -49,18 +47,23 @@ impl Theme {
             ((accent_abgr >> 16) & 0xFF) as u8,
         ];
 
-        let (hover, press, drop_alpha) = if dark {
-            ([255, 255, 255], [255, 255, 255], 70)
-        } else {
-            ([0, 0, 0], [0, 0, 0], 60)
-        };
+        Self { dark, accent }
+    }
 
-        Self {
-            dark,
-            hover_bg: premul(hover, 26),
-            drop_bg: premul(accent, drop_alpha),
-            press_bg: premul(press, 48),
-            accent,
-        }
+    /// 悬停底板：原版 `InactivePointerOver` → `ShellTaskbarItemFillColorAltSecondaryBrush`
+    /// （深色 `#0FFFFFFF` = 白 15/255，浅色 `#80FFFFFF` = 白 128/255）。
+    pub fn hover_plate(&self) -> [u8; 4] {
+        premul([255, 255, 255], if self.dark { 15 } else { 128 })
+    }
+
+    /// 按下底板：原版 `InactivePressed` → `ShellTaskbarItemFillColorTertiaryBrush`
+    /// （深色 `#0AFFFFFF`，浅色 `#4CFFFFFF`）。
+    pub fn press_plate(&self) -> [u8; 4] {
+        premul([255, 255, 255], if self.dark { 10 } else { 76 })
+    }
+
+    /// 拖放悬停：沿用强调色，作为"可放下"的额外提示。
+    pub fn drop_plate(&self) -> [u8; 4] {
+        premul(self.accent, if self.dark { 70 } else { 60 })
     }
 }

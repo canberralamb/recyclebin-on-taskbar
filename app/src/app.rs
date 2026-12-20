@@ -24,7 +24,7 @@ use crate::util::{data_dir, pcw, w};
 
 pub const TRAY_MSG: u32 = WM_APP + 1;
 pub const SHOW_MENU_MSG: u32 = WM_APP + 2;
-/// 设置窗口等 UI 把命令转发给主窗口
+/// 命令行参数等把命令转发给主窗口（如 `--export-diagnostics`）
 pub const RUN_COMMAND_MSG: u32 = WM_APP + 6;
 pub const BIN_RESULT_MSG: u32 = WM_APP + 3;
 /// z 序发生变化的通知（来自 SetWinEventHook 回调，跨线程投递）
@@ -49,7 +49,6 @@ pub(crate) const ID_RESTART_EXPLORER: usize = 121;
 pub(crate) const ID_OPEN_LOG: usize = 122;
 pub(crate) const ID_ABOUT: usize = 130;
 pub(crate) const ID_EXIT: usize = 199;
-pub(crate) const ID_OPEN_SETTINGS: usize = 180;
 pub(crate) const ID_EXPORT_DIAG: usize = 181;
 
 pub struct App {
@@ -65,6 +64,8 @@ pub struct App {
     input_timer_on: bool,
     bin_query_in_flight: bool,
     zorder_hook: HWINEVENTHOOK,
+    last_fg: HWND,
+    last_fs_check: Instant,
 }
 
 fn menu_add(hmenu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
@@ -74,77 +75,77 @@ fn menu_add(hmenu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
     }
 }
 
-/// 构建托盘菜单（独立成函数，便于自检枚举菜单项）
+/// 构建托盘菜单（独立成函数，便于自检枚举菜单项）。
+///
+/// 所有设置项与常用动作都集中在这一个右键菜单里，不再保留单独的设置窗口。
 pub(crate) fn build_tray_menu(cfg: &Config, autostart: bool) -> Option<HMENU> {
     let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
         return None;
     };
 
-    unsafe {
-        menu_add(
-            hmenu,
-            if cfg.show_recycle_bin {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            },
-            ID_SHOW_BIN,
-            "显示回收站图标",
-        );
-        menu_add(hmenu, MF_SEPARATOR, 0, "");
-        menu_add(
-            hmenu,
-            if autostart {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            },
-            ID_AUTOSTART,
-            "开机自启",
-        );
-        let sub = CreatePopupMenu().unwrap_or_default();
-        menu_add(
-            sub,
-            if cfg.align_guard == AlignGuard::Off {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
-            ID_ALIGN_OFF,
-            "关闭",
-        );
-        menu_add(
-            sub,
-            if cfg.align_guard == AlignGuard::Prompt {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
-            ID_ALIGN_PROMPT,
-            "提示",
-        );
-        menu_add(
-            sub,
-            if cfg.align_guard == AlignGuard::AutoFix {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING
-            },
-            ID_ALIGN_AUTO,
-            "自动修复",
-        );
-        menu_add(hmenu, MF_POPUP, sub.0 as usize, "任务栏对齐守护");
-        menu_add(hmenu, MF_STRING, ID_APPLY_CENTER, "立即设置任务栏居中…");
-        menu_add(hmenu, MF_SEPARATOR, 0, "");
-        menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
-        menu_add(hmenu, MF_STRING, ID_RESTART_EXPLORER, "重启资源管理器…");
-        menu_add(hmenu, MF_STRING, ID_OPEN_LOG, "打开日志文件夹");
-        menu_add(hmenu, MF_SEPARATOR, 0, "");
-        menu_add(hmenu, MF_STRING, ID_OPEN_SETTINGS, "设置…");
-        menu_add(hmenu, MF_STRING, ID_EXPORT_DIAG, "导出诊断…");
-        menu_add(hmenu, MF_STRING, ID_ABOUT, "关于 recyclebin-on-taskbar");
-        menu_add(hmenu, MF_STRING, ID_EXIT, "退出");
-    }
+    menu_add(
+        hmenu,
+        if cfg.show_recycle_bin {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        },
+        ID_SHOW_BIN,
+        "显示回收站图标",
+    );
+    menu_add(hmenu, MF_SEPARATOR, 0, "");
+    menu_add(
+        hmenu,
+        if autostart {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        },
+        ID_AUTOSTART,
+        "开机自启",
+    );
+
+    let sub = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    menu_add(
+        sub,
+        if cfg.align_guard == AlignGuard::Off {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+        ID_ALIGN_OFF,
+        "关闭",
+    );
+    menu_add(
+        sub,
+        if cfg.align_guard == AlignGuard::Prompt {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+        ID_ALIGN_PROMPT,
+        "提示",
+    );
+    menu_add(
+        sub,
+        if cfg.align_guard == AlignGuard::AutoFix {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+        ID_ALIGN_AUTO,
+        "自动修复",
+    );
+    menu_add(hmenu, MF_POPUP, sub.0 as usize, "任务栏对齐守护");
+    menu_add(hmenu, MF_STRING, ID_APPLY_CENTER, "立即设置任务栏居中…");
+    menu_add(hmenu, MF_SEPARATOR, 0, "");
+    menu_add(hmenu, MF_STRING, ID_OPEN_BIN, "打开回收站");
+    menu_add(hmenu, MF_STRING, ID_RESTART_EXPLORER, "重启资源管理器…");
+    menu_add(hmenu, MF_STRING, ID_OPEN_LOG, "打开日志文件夹");
+    menu_add(hmenu, MF_SEPARATOR, 0, "");
+    menu_add(hmenu, MF_STRING, ID_EXPORT_DIAG, "导出诊断…");
+    menu_add(hmenu, MF_STRING, ID_ABOUT, "关于 recyclebin-on-taskbar");
+    menu_add(hmenu, MF_STRING, ID_EXIT, "退出");
 
     Some(hmenu)
 }
@@ -163,10 +164,12 @@ impl App {
             input_timer_on: false,
             bin_query_in_flight: false,
             zorder_hook: HWINEVENTHOOK(std::ptr::null_mut()),
+            last_fg: HWND::default(),
+            last_fs_check: Instant::now(),
         }
     }
 
-    /// 光标是否接近任一任务栏（决定是否启用 30ms 快速轮询）
+    /// 光标是否接近任一任务栏（决定是否启用 30 ms 快速轮询）
     fn cursor_near_taskbar(&self) -> bool {
         if self.overlays.is_empty() {
             return false;
@@ -248,11 +251,25 @@ impl App {
 
         // 全屏窗口（无边框全屏游戏等）会盖住任务栏：按显示器隐藏叠加层，
         // 否则图标会悬浮在全屏窗口左下角。全屏结束后自动恢复。
-        let guard = fullscreen::FullscreenGuard::detect();
-        for ov in self.overlays.values_mut() {
-            let hide = guard.hides(&ov.taskbar);
-            ov.set_fullscreen_hidden(hide);
-            if !full {
+        //
+        // 性能：全屏检测包含 SHQueryUserNotificationState + WindowFromPoint 等调用，
+        // 只在全量扫描、前台窗口变化或距上次检测超过 1 s 时执行（F11 切换全屏时
+        // 前台 HWND 可能不变，所以保留 1 s 兜底）。
+        let fg = unsafe { GetForegroundWindow() };
+        let due = full
+            || fg != self.last_fg
+            || self.last_fs_check.elapsed() >= Duration::from_secs(1);
+        if due {
+            self.last_fg = fg;
+            self.last_fs_check = Instant::now();
+            let guard = fullscreen::FullscreenGuard::detect();
+            for ov in self.overlays.values_mut() {
+                let hide = guard.hides(&ov.taskbar);
+                ov.set_fullscreen_hidden(hide);
+            }
+        }
+        if !full {
+            for ov in self.overlays.values_mut() {
                 ov.update_hover_from_cursor();
                 ov.ensure_on_top();
             }
@@ -446,7 +463,6 @@ impl App {
                     ops::restart_explorer();
                 }
             }
-            ID_OPEN_SETTINGS => crate::ui::settings::open(hwnd),
             ID_EXPORT_DIAG => match crate::diagnostics::export() {
                 Ok(p) => ops::info(
                     hwnd,
@@ -491,7 +507,12 @@ impl App {
         self.update_input_timer(hwnd);
 
         if full {
-            self.request_bin_refresh(hwnd);
+            // 回收站变化主要靠 SHChangeNotify 事件；这里只做兜底：
+            // 注册失败时每 10 s 轮询，注册成功时每 60 s 校验一次。
+            let fallback = self.notify_reg == 0;
+            if fallback || self.tick % (FULL_SCAN_EVERY * 6) == 0 {
+                self.request_bin_refresh(hwnd);
+            }
             self.check_alignment(hwnd);
         }
     }

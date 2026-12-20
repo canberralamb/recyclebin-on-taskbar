@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, DrawIconEx, HICON, DI_NORMAL};
 
 use crate::ui::surface::IconImage;
-use crate::util::{expand_env, from_wide, pcw, reg_string, w};
+use crate::util::{expand_env, pcw, reg_string, w};
 
 const CLSID_ICON_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon";
@@ -70,8 +70,16 @@ fn hicon_to_image(hicon: HICON, px: i32) -> Option<IconImage> {
         let old = SelectObject(mem, HGDIOBJ(dib.0));
         std::ptr::write_bytes(bits as *mut u8, 0, (px * px * 4) as usize);
         let _ = DrawIconEx(mem, 0, 0, hicon, px, px, 0, None, DI_NORMAL);
-        let bgra =
+        // DrawIconEx 写入的是直通 alpha；这里一次性转成预乘 BGRA，
+        // 之后每帧合成只需整数拷贝，不再做浮点重采样。
+        let mut bgra =
             std::slice::from_raw_parts(bits as *const u8, (px * px * 4) as usize).to_vec();
+        for p in bgra.chunks_exact_mut(4) {
+            let a = p[3] as u32;
+            p[0] = (p[0] as u32 * a / 255) as u8;
+            p[1] = (p[1] as u32 * a / 255) as u8;
+            p[2] = (p[2] as u32 * a / 255) as u8;
+        }
         SelectObject(mem, old);
         let _ = DeleteObject(HGDIOBJ(dib.0));
         let _ = DeleteDC(mem);
@@ -138,21 +146,23 @@ pub fn load_tray_icon(px: i32) -> Option<HICON> {
     }
 }
 
-/// 读取回收站显示名（"回收站" / "Recycle Bin"），用于菜单文案
-pub fn display_name() -> String {
-    let mut buf = [0u16; 260];
-    unsafe {
-        let pidl = SHGetKnownFolderItem::<IShellItem>(
-            &FOLDERID_RecycleBinFolder,
-            KF_FLAG_DEFAULT,
-            None,
-        )
-        .ok()
-        .and_then(|item| item.GetDisplayName(SIGDN_NORMALDISPLAY).ok());
-        if let Some(pw) = pidl {
-            return pw.to_string().unwrap_or_default();
+/// 图标提取失败时的兜底：一个预乘 BGRA 的实心圆，保证仍能看到可点击的图标。
+pub fn fallback_icon(px: i32) -> IconImage {
+    let px = px.max(1);
+    let mut bgra = vec![0u8; (px * px * 4) as usize];
+    let c = px as f32 / 2.0;
+    let r = px as f32 * 0.4;
+    for y in 0..px {
+        for x in 0..px {
+            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt();
+            let cov = (r - d + 0.5).clamp(0.0, 1.0);
+            let a = (cov * 255.0).round() as u32;
+            let i = ((y * px + x) * 4) as usize;
+            bgra[i] = (40 * a / 255) as u8;
+            bgra[i + 1] = (90 * a / 255) as u8;
+            bgra[i + 2] = (160 * a / 255) as u8;
+            bgra[i + 3] = a as u8;
         }
     }
-    let _ = &mut buf;
-    from_wide(&buf)
+    IconImage { w: px, h: px, bgra }
 }

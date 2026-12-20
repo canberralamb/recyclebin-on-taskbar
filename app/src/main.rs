@@ -1,7 +1,6 @@
 //! recyclebin-on-taskbar 入口：单实例、DPI、崩溃兜底
 
 #![windows_subsystem = "windows"]
-#![allow(dead_code)]
 
 mod app;
 mod config;
@@ -93,11 +92,8 @@ fn main() {
         return;
     }
 
-    // Phase 4：让运行中的实例打开设置窗口 / 导出诊断（也方便脚本与自测）
-    for (flag, cmd_id) in [
-        ("--open-settings", app::ID_OPEN_SETTINGS),
-        ("--export-diagnostics", app::ID_EXPORT_DIAG),
-    ] {
+    // 让运行中的实例导出诊断（也方便脚本与自测）
+    for (flag, cmd_id) in [("--export-diagnostics", app::ID_EXPORT_DIAG)] {
         if args.iter().any(|a| a == flag) {
             let cls = w("RecycleBinOnTaskbarMsg");
             if let Ok(hwnd) = unsafe { FindWindowW(pcw(&cls), PCWSTR::null()) } {

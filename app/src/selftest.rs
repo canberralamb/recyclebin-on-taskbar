@@ -16,11 +16,6 @@ use crate::util::{pcw, w};
 
 const MARKER: &[u8] = b"recyclebin-on-taskbar selftest payload";
 
-/// 供外部脚本构造同内容测试文件
-pub fn test_marker() -> &'static [u8] {
-    MARKER
-}
-
 fn set_hdrop_clipboard(path: &str) -> bool {
     let mut payload: Vec<u16> = path.encode_utf16().collect();
     payload.push(0);
@@ -260,10 +255,9 @@ fn dump_menu(h: HMENU, depth: usize, out: &mut Vec<String>) {
 
 pub fn run_tray_menu_selftest() -> bool {
     let cfg = crate::config::Config::load();
-    let Some(menu) = crate::app::build_tray_menu(
-        &cfg,
-        crate::platform::startup::is_enabled(),
-    ) else {
+    let Some(menu) =
+        crate::app::build_tray_menu(&cfg, crate::platform::startup::is_enabled())
+    else {
         crate::loge!("FAIL: build_tray_menu 返回 None");
         return false;
     };
@@ -278,15 +272,35 @@ pub fn run_tray_menu_selftest() -> bool {
     }
     let all = out.join("\n");
     let checks = [
-        ("显示回收站图标", "功能1 开关"),
-        ("任务栏对齐守护", "对齐守护"),
+        ("显示回收站图标", "设置：显示图标"),
+        ("开机自启", "设置：开机自启"),
+        ("任务栏对齐守护", "设置：对齐守护"),
+        ("关闭", "对齐守护选项"),
+        ("提示", "对齐守护选项"),
+        ("自动修复", "对齐守护选项"),
+        ("立即设置任务栏居中", "对齐守护动作"),
         ("打开回收站", "常用命令"),
+        ("重启资源管理器", "维护"),
+        ("打开日志文件夹", "维护"),
+        ("导出诊断", "维护"),
+        ("关于 recyclebin-on-taskbar", "关于"),
+        ("退出", "退出"),
     ];
+    // 设置窗口已移除：菜单里不应再出现独立的「设置…」入口
+    let forbidden = ["设置…"];
     let mut ok = true;
     for (needle, what) in checks {
         let found = all.contains(needle);
         crate::logi!("  {} {what}（{needle}）", if found { "OK  " } else { "MISS" });
         ok &= found;
+    }
+    for needle in forbidden {
+        let found = all.contains(needle);
+        crate::logi!(
+            "  {} 不保留独立设置窗口入口（{needle}）",
+            if found { "DUP " } else { "OK  " }
+        );
+        ok &= !found;
     }
     crate::logi!("自检结论: {}", if ok { "PASS" } else { "FAIL" });
     ok

@@ -131,16 +131,3 @@ pub fn rect_is_hidden(appbar: &RECT, rect: &RECT) -> bool {
     let (iw, ih) = rect_intersection(appbar, rect);
     iw <= 2 || ih <= 2
 }
-
-/// 计算叠加图标的目标矩形：最左侧、垂直居中
-pub fn icon_rect(info: &TaskbarInfo, icon_px: i32, margin_logical: f32) -> RECT {
-    let margin = (margin_logical * info.dpi as f32 / 96.0).round() as i32;
-    let height = taskbar_height(info);
-    let top = info.appbar.top + (height - icon_px) / 2;
-    RECT {
-        left: info.appbar.left + margin,
-        top,
-        right: info.appbar.left + margin + icon_px,
-        bottom: top + icon_px,
-    }
-}

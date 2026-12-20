@@ -33,13 +33,6 @@ impl AlignGuard {
         }
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            AlignGuard::Off => "关闭",
-            AlignGuard::Prompt => "提示",
-            AlignGuard::AutoFix => "自动修复",
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

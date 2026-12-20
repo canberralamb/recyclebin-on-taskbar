@@ -1,7 +1,11 @@
 //! 回收站叠加窗口：渲染、悬停态、点击、右键菜单、拖放
+//!
+//! 悬停交互对齐 Windows 11 任务栏按钮（参数见 `ui/hover.rs` 与 `docs/PHASE5.md`）：
+//! 图标固定 26 px 不放大；44×40、4 px 圆角、低不透明度的底板在 83 ms 内线性渐显/渐隐。
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, Result};
 use windows::Win32::Foundation::*;
@@ -9,12 +13,15 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{RegisterDragDrop, RevokeDragDrop, IDropTarget};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::*;
+
 use crate::config::Config;
+use crate::platform::dpi;
 use crate::platform::taskbar::{self, TaskbarInfo};
 use crate::shell::context_menu;
 use crate::shell::drop_target::{BinDropTarget, DropEvent};
 use crate::shell::ops;
 use crate::shell::recycle_state;
+use crate::ui::hover::{self, Fade};
 use crate::ui::surface::{IconImage, Surface};
 use crate::ui::theme::Theme;
 use crate::util::{pcw, w};
@@ -25,9 +32,9 @@ const WM_DROP_ENTER: u32 = WM_APP + 30;
 const WM_DROP_LEAVE: u32 = WM_APP + 31;
 const WM_DROP_DONE: u32 = WM_APP + 32;
 
-const WINDOW_LOGICAL: f32 = 32.0;
-const MARGIN_LOGICAL: f32 = 6.0;
-const HOVER_SCALE: f32 = 1.14;
+/// 悬停过渡期间才存在的帧计时器（约 60 fps）；动画结束立即销毁。
+const ANIM_TIMER_ID: usize = 1;
+const ANIM_TIMER_MS: u32 = 15;
 
 pub struct Overlay {
     pub hwnd: HWND,
@@ -36,12 +43,18 @@ pub struct Overlay {
     theme: Theme,
     surface: Option<Surface>,
     icons: Option<(IconImage, IconImage)>,
+    /// 圆角底板覆盖率（尺寸/DPI 变化时重建）
+    mask: Vec<u8>,
+    fade: Fade,
+    anim_timer_on: bool,
     pub bin_empty: bool,
     hover: bool,
     drop_hover: bool,
     pressed: bool,
+    win_w: i32,
+    win_h: i32,
     icon_px: i32,
-    win_px: i32,
+    radius: f32,
     drop_target: Option<IDropTarget>,
     shown: bool,
     suppressed: bool,
@@ -49,8 +62,8 @@ pub struct Overlay {
     key_left: bool,
     key_right: bool,
     menu_open: bool,
-    last_drop: Option<std::time::Instant>,
-    last_topmost_fix: Option<std::time::Instant>,
+    last_drop: Option<Instant>,
+    last_topmost_fix: Option<Instant>,
 }
 
 thread_local! {
@@ -79,20 +92,26 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
             // 这里只吞掉消息，避免 DefWindowProc 产生默认行为。
             LRESULT(0)
         }
+        WM_TIMER => {
+            if wp.0 == ANIM_TIMER_ID {
+                ov.render();
+            }
+            LRESULT(0)
+        }
         WM_DROP_ENTER => {
             ov.drop_hover = wp.0 != 0;
-            ov.render();
+            ov.sync_plate();
             LRESULT(0)
         }
         WM_DROP_LEAVE => {
             ov.drop_hover = false;
-            ov.render();
+            ov.sync_plate();
             LRESULT(0)
         }
         WM_DROP_DONE => {
             ov.drop_hover = false;
-            ov.last_drop = Some(std::time::Instant::now());
-            ov.render();
+            ov.last_drop = Some(Instant::now());
+            ov.sync_plate();
             LRESULT(0)
         }
         WM_BIN_CHANGED => {
@@ -114,7 +133,6 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_SETTINGCHANGE => {
             ov.reload_theme();
-            ov.render();
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -183,12 +201,17 @@ impl Overlay {
                 theme: Theme::load(),
                 surface: None,
                 icons: None,
+                mask: Vec::new(),
+                fade: Fade::new(),
+                anim_timer_on: false,
                 bin_empty,
                 hover: false,
                 drop_hover: false,
                 pressed: false,
+                win_w: 16,
+                win_h: 16,
                 icon_px: 16,
-                win_px: 16,
+                radius: 0.0,
                 drop_target: None,
                 shown: false,
                 suppressed: false,
@@ -236,14 +259,14 @@ impl Overlay {
             }
 
             ov.layout();
-            let rc = ov.anchor_rect(ov.win_px);
+            let rc = ov.anchor_rect(ov.win_w, ov.win_h);
             crate::logi!(
                 "叠加层 hwnd={:?} rect=({},{}) {}x{} dpi={}",
                 hwnd.0,
                 rc.left,
                 rc.top,
-                ov.win_px,
-                ov.win_px,
+                ov.win_w,
+                ov.win_h,
                 ov.taskbar.dpi
             );
             Ok(ov)
@@ -252,6 +275,10 @@ impl Overlay {
 
     pub fn reload_theme(&mut self) {
         self.theme = Theme::load();
+        self.sync_plate();
+        if self.shown {
+            self.render();
+        }
     }
 
     pub fn reload_config_visibility(&mut self) {
@@ -282,7 +309,8 @@ impl Overlay {
     }
 
     /// 轻量几何刷新（自动隐藏 / 位置变化）
-    pub fn refresh_geometry(&mut self) {        let mut rect = RECT::default();
+    pub fn refresh_geometry(&mut self) {
+        let mut rect = RECT::default();
         if unsafe { GetWindowRect(self.taskbar.hwnd, &mut rect) }.is_err() {
             return;
         }
@@ -306,6 +334,60 @@ impl Overlay {
         }
     }
 
+    /// 光标是否落在叠加层（即任务栏按钮格）内
+    pub fn hit_test(&self, pt: POINT) -> bool {
+        let rc = self.anchor_rect(self.win_w, self.win_h);
+        pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+    }
+
+    /// 当前状态对应的底板目标颜色（预乘 BGRA）
+    fn plate_target(&self) -> [u8; 4] {
+        if self.drop_hover {
+            self.theme.drop_plate()
+        } else if self.pressed {
+            self.theme.press_plate()
+        } else if self.hover {
+            self.theme.hover_plate()
+        } else {
+            [0, 0, 0, 0]
+        }
+    }
+
+    /// 状态变化后更新底板目标：颜色不同则从当前值开始 83 ms 过渡。
+    fn sync_plate(&mut self) {
+        let target = self.plate_target();
+        if !self.shown {
+            self.fade.snap(target);
+            self.stop_anim_timer();
+            return;
+        }
+        if self.fade.target() != target {
+            self.fade.set_target(target, Instant::now());
+            if self.fade.is_animating() {
+                self.start_anim_timer();
+            }
+            self.render();
+        }
+    }
+
+    fn start_anim_timer(&mut self) {
+        if !self.anim_timer_on {
+            unsafe {
+                SetTimer(Some(self.hwnd), ANIM_TIMER_ID, ANIM_TIMER_MS, None);
+            }
+            self.anim_timer_on = true;
+        }
+    }
+
+    fn stop_anim_timer(&mut self) {
+        if self.anim_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
+            }
+            self.anim_timer_on = false;
+        }
+    }
+
     /// 轮询输入：悬停、左键点击、右键菜单（窗口按钮消息在本机不投递，故统一走这里）
     pub fn poll_input(&mut self) {
         if !self.shown {
@@ -314,30 +396,23 @@ impl Overlay {
             self.pressed = false;
             if self.hover {
                 self.hover = false;
-                self.render();
+                self.sync_plate();
             }
             return;
         }
-
-        // 光标就在图标上时高频检查一次 z 序，尽量减少"被遮住"的可感知时长
-        self.ensure_on_top();
 
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
-            return;
-        }
-        let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+        let inside = self.hit_test(pt);
 
         if inside != self.hover {
             self.hover = inside;
             if !inside {
                 self.pressed = false;
             }
-            self.render();
+            self.sync_plate();
         }
 
         if self.menu_open {
@@ -353,15 +428,15 @@ impl Overlay {
         if left && !self.key_left {
             if inside && !self.drop_hover {
                 self.pressed = true;
-                self.render();
+                self.sync_plate();
             }
         } else if !left && self.key_left {
             let opened = self.pressed && inside && !self.drop_hover;
             self.pressed = false;
-            self.render();
+            self.sync_plate();
             let recent_drop = self
                 .last_drop
-                .map(|t| t.elapsed() < std::time::Duration::from_millis(600))
+                .map(|t| t.elapsed() < Duration::from_millis(600))
                 .unwrap_or(false);
             if opened && !recent_drop {
                 crate::logi!("点击回收站图标 -> 打开");
@@ -377,7 +452,7 @@ impl Overlay {
             self.key_left = false;
             self.key_right = false;
             self.hover = false;
-            self.render();
+            self.sync_plate();
             return;
         }
 
@@ -430,10 +505,10 @@ impl Overlay {
             }
         }
         // 限制日志频率，避免与外部程序反复抢 z 序时刷屏
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let quiet = self
             .last_topmost_fix
-            .map(|t| t.elapsed() > std::time::Duration::from_secs(3))
+            .map(|t| t.elapsed() > Duration::from_secs(3))
             .unwrap_or(true);
         if quiet {
             crate::logi!("任务栏曾被提到上层，已重新置顶叠加层");
@@ -452,18 +527,13 @@ impl Overlay {
         if unsafe { GetCursorPos(&mut pt) }.is_err() {
             return;
         }
-        let mut rc = RECT::default();
-        if unsafe { GetWindowRect(self.hwnd, &mut rc) }.is_err() {
-            return;
-        }
-        let inside = pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom;
+        let inside = self.hit_test(pt);
         if inside != self.hover {
             self.hover = inside;
             if !inside {
                 self.pressed = false;
             }
-            crate::logi!("hover {}", if inside { "enter" } else { "leave" });
-            self.render();
+            self.sync_plate();
         }
     }
 
@@ -477,6 +547,8 @@ impl Overlay {
             self.hover = false;
             self.pressed = false;
             self.drop_hover = false;
+            self.fade.snap([0, 0, 0, 0]);
+            self.stop_anim_timer();
         }
         unsafe {
             if show {
@@ -490,27 +562,38 @@ impl Overlay {
 
     pub fn layout(&mut self) {
         let dpi = self.taskbar.dpi;
-        let icon_px = (24.0 * dpi as f32 / 96.0).round() as i32;
-        let win_px = (WINDOW_LOGICAL * dpi as f32 / 96.0).round() as i32;
-        let rc = self.anchor_rect(win_px);
+        let win_w = dpi::px(hover::PLATE_W_LOGICAL, dpi).max(8);
+        let win_h = dpi::px(hover::PLATE_H_LOGICAL, dpi).max(8);
+        let icon_px = dpi::px(hover::ICON_LOGICAL, dpi).max(8);
+        let radius = hover::PLATE_RADIUS_LOGICAL * dpi::scale(dpi);
+        let rc = self.anchor_rect(win_w, win_h);
 
-        let size_changed = icon_px != self.icon_px || win_px != self.win_px;
-        self.icon_px = icon_px.max(8);
-        self.win_px = win_px.max(8);
+        let size_changed = win_w != self.win_w
+            || win_h != self.win_h
+            || icon_px != self.icon_px
+            || (radius - self.radius).abs() > 0.01;
+        self.win_w = win_w;
+        self.win_h = win_h;
+        self.icon_px = icon_px;
+        self.radius = radius;
 
         if size_changed || self.surface.is_none() {
-            match Surface::new(self.win_px, self.win_px) {
+            match Surface::new(win_w, win_h) {
                 Ok(s) => self.surface = Some(s),
                 Err(e) => {
                     crate::logw!("Surface 创建失败: {e:?}");
                     return;
                 }
             }
-            let icon_target = (self.win_px as f32 * 0.82).round() as i32;
-            self.icons = recycle_state::load_icons(icon_target.max(8));
-            if self.icons.is_none() {
-                crate::logw!("回收站图标加载失败（使用纯色块兜底）");
+            self.mask = hover::rounded_rect_mask(win_w, win_h, radius);
+            let loaded = recycle_state::load_icons(icon_px);
+            if loaded.is_none() {
+                crate::logw!("回收站图标加载失败（使用纯色圆兜底）");
             }
+            self.icons = Some(loaded.unwrap_or_else(|| {
+                let f = recycle_state::fallback_icon(icon_px);
+                (f.clone(), f)
+            }));
         }
 
         unsafe {
@@ -519,8 +602,8 @@ impl Overlay {
                 Some(HWND_TOPMOST),
                 rc.left,
                 rc.top,
-                self.win_px,
-                self.win_px,
+                win_w,
+                win_h,
                 SWP_NOACTIVATE,
             );
         }
@@ -535,75 +618,50 @@ impl Overlay {
         }
     }
 
-    fn anchor_rect(&self, win_px: i32) -> RECT {
+    fn anchor_rect(&self, win_w: i32, win_h: i32) -> RECT {
         let info = &self.taskbar;
-        let margin = (MARGIN_LOGICAL * info.dpi as f32 / 96.0).round() as i32;
+        let margin = dpi::px(hover::MARGIN_LOGICAL, info.dpi);
         let height = taskbar::taskbar_height(info);
-        let top = info.appbar.top + (height - win_px) / 2;
+        let top = info.appbar.top + (height - win_h) / 2;
         RECT {
             left: info.appbar.left + margin,
             top,
-            right: info.appbar.left + margin + win_px,
-            bottom: top + win_px,
+            right: info.appbar.left + margin + win_w,
+            bottom: top + win_h,
         }
     }
 
     pub fn render(&mut self) {
-        let rc = self.anchor_rect(self.win_px);
-        let win_px = self.win_px;
-        let hover = self.hover;
-        let drop_hover = self.drop_hover;
-        let pressed = self.pressed;
+        if !self.shown {
+            return;
+        }
+        let rc = self.anchor_rect(self.win_w, self.win_h);
+        let win_w = self.win_w;
+        let win_h = self.win_h;
+        let icon_px = self.icon_px;
+
+        let (color, animating) = self.fade.sample(Instant::now());
+        if !animating {
+            self.stop_anim_timer();
+        }
+        let plate = [
+            color[0].round().clamp(0.0, 255.0) as u8,
+            color[1].round().clamp(0.0, 255.0) as u8,
+            color[2].round().clamp(0.0, 255.0) as u8,
+            color[3].round().clamp(0.0, 255.0) as u8,
+        ];
         let bin_empty = self.bin_empty;
 
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        surface.clear();
-
-        if hover || drop_hover || pressed {
-            let color = if drop_hover {
-                self.theme.drop_bg
-            } else if pressed {
-                self.theme.press_bg
-            } else {
-                self.theme.hover_bg
-            };
-            let radius = (win_px as f32 * 0.28).max(2.0);
-            surface.fill_round_rect(0, 0, win_px, win_px, radius, color);
-        }
-
-        let icon_scale = if hover && !drop_hover { HOVER_SCALE } else { 1.0 };
-        let base = (win_px as f32 * 0.75) as i32;
-        let draw_px = ((base as f32) * icon_scale).round() as i32;
-
-        if let Some((empty, full)) = &self.icons {
-            let icon = if bin_empty { empty } else { full };
-            let (dw, dh) = if drop_hover {
-                (draw_px * 9 / 10, draw_px * 9 / 10)
-            } else {
-                (draw_px, draw_px)
-            };
-            let ox = (win_px - dw) / 2;
-            let oy = (win_px - dh) / 2;
-            surface.blend_icon(icon, ox, oy, dw, dh, 1.0);
-        } else {
-            surface.fill_round_rect(
-                (win_px - draw_px) / 2,
-                (win_px - draw_px) / 2,
-                draw_px,
-                draw_px,
-                draw_px as f32 / 2.0,
-                [40, 90, 160, 255],
-            );
-        }
-
-        // 透明区域给 1/255 alpha，让整块区域都能收到鼠标消息
-        for px in surface.pixels.chunks_exact_mut(4) {
-            if px[3] == 0 {
-                px[3] = 1;
-            }
-        }
+        let icon = self
+            .icons
+            .as_ref()
+            .map(|(empty, full)| if bin_empty { empty } else { full });
+        let icon_x = (win_w - icon_px) / 2;
+        let icon_y = (win_h - icon_px) / 2;
+        surface.compose(&self.mask, plate, icon, icon_x, icon_y);
 
         if let Err(e) = surface.upload(self.hwnd, rc.left, rc.top) {
             crate::logw!("UpdateLayeredWindow 失败: {e:?}");
@@ -613,6 +671,7 @@ impl Overlay {
 
 impl Drop for Overlay {
     fn drop(&mut self) {
+        self.stop_anim_timer();
         unsafe {
             // 先断开 user data，避免 DestroyWindow 期间回调到正在析构的对象
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);

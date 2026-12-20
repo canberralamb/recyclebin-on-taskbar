@@ -3,14 +3,6 @@
 version = 4
 
 [[package]]
-name = "bt-spike"
-version = "0.1.0"
-dependencies = [
- "windows",
- "windows-core",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -30,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "recyclebin-on-taskbar"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows",
  "windows-core",

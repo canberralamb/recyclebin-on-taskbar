@@ -4,6 +4,8 @@
 >
 > **Phase 0 已完成**：全部关键假设已在本机实测，结论与数据见 [SPIKE.md](./SPIKE.md)。本文档已按实测结果修订（见 SPIKE §8）。
 > **Phase 1 已完成**：功能1 MVP 已实现并通过验收（含真实拖拽、explorer 重启恢复），见 [PHASE1.md](./PHASE1.md)。
+> **Phase 5 已完成**：托盘菜单去重、Win11 原版悬停动画对齐、渲染/轮询性能优化，见 [PHASE5.md](./PHASE5.md)。
+> **Phase 6 已完成**：按用户要求，所有设置项全部放回托盘右键菜单，设置窗口已移除，见 [PHASE6.md](./PHASE6.md)。
 
 ---
 
@@ -315,7 +317,8 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 1. 判定：从叠加层沿 `GW_HWNDPREV` 向上走（上限 64 步），若遇到 `taskbar.hwnd` 即视为被盖住。
 2. 修复：`SetWindowPos(overlay, HWND_TOPMOST, 0,0,0,0, SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOOWNERZORDER)` 后 `render()`。
    > **实测坑**：`SetWindowPos(overlay, hWndInsertAfter = 任务栏, …)` 返回成功但**窗口并不移动**，只有 `HWND_TOPMOST` 生效。
-3. 时机：`EVENT_OBJECT_REORDER` 钩子（`WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS`，回调里只 `PostMessage`）→ 即时；加上 250 ms 巡检与"光标在图标上时 30 ms 轮询"两条兜底。
+3. 时机：`EVENT_OBJECT_REORDER` 钩子（`WINEVENT_OUTOFCONTEXT|WINEVENT_SKIPOWNPROCESS`，回调里只 `PostMessage`）→ 即时；加上 250 ms 巡检兜底。
+   （Phase 5 起移除了 30 ms 输入轮询里的 z 序遍历：本机链上有 11+ 个窗口，每次轮询都走一遍会明显抬高悬停 CPU；钩子 + 250 ms 巡检已足够。）
 4. 开销：空闲 0%（15 s 采样 0 ms）；钩子安装后空闲仍 ≤ 0.16 %；只有在真的被抢时才重绘（日志 3 s 节流，避免刷屏）。
 5. 极端情况（外部每 200 ms 抢一次 topmost 持续 10 s）实测可见率 100 %，期间 CPU 1.09 % 单核——属于人为构造的对抗场景，真实 TTB 不会这样。
 
@@ -370,6 +373,39 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 | 无边框全屏 topmost 窗口 | ✅ 已隐藏 |
 | 全屏窗口关闭后 | ✅ 恢复可见 |
 | 普通最大化窗口 | ✅ 保持可见（无误隐藏） |
+
+### 6.13 悬停高亮：对齐 Win11 原版任务栏按钮（2026-12-20，Phase 5）
+
+**原版依据**（从本机 24H2 的 `Taskbar.View.dll` / `resources.pri` 中提取 XBF 并反编译，
+详见 [PHASE5.md](./PHASE5.md) §2）：
+
+- `Taskbar.TaskListButton` 模板里的 `Border#BackgroundElement` 使用
+  `BrushTransition Duration="0:0:0.083"`（**83 ms 线性**）；
+- `InactivePointerOver` → `ShellTaskbarItemFillColorAltSecondaryBrush`：
+  深色 `#0FFFFFFF`（白 5.9%）、浅色 `#80FFFFFF`（白 50%）；
+- `InactivePressed` → `ShellTaskbarItemFillColorTertiaryBrush`：
+  深色 `#0AFFFFFF`（白 3.9%）、浅色 `#4CFFFFFF`（白 30%）；
+- 按钮单元 44×48（UIA 实测），悬停底板 **44×40**、圆角 **4**；图标不参与任何缩放动画。
+
+**实现**：
+
+- 叠加层窗口从 32×32 改为 44×40；底板圆角 4 px；图标固定 26 px（比旧 24 px 略大，
+  补偿回收站桶形字形的内边距，悬停时不再 ×1.14 放大）；
+- `ui/hover.rs` 的 `Fade` 按 83 ms 线性插值，目标中途变化时从当前采样值重新计时；
+  只有过渡期间存在 15 ms 帧计时器，结束后销毁；
+- 底板覆盖率用圆角矩形 SDF 预计算（抗锯齿），图标加载时一次性预乘 BGRA；
+  每帧只做整数 alpha-over 合成，不再逐帧浮点重采样；
+- 拖放悬停仍用强调色底板，但图标不再缩小。
+
+**实测**（release 0.1.2，30 s 平均）：空闲 CPU 0.156%、悬停静止 CPU 0.521%、
+私有内存 1.98 MB、工作集 15.3 MB；逐帧截图确认 83 ms 渐显/渐隐、44×40 底板、
+图标字形空闲/悬停均为 19×23（不放大）。详见 [PHASE5.md](./PHASE5.md) §4–§5。
+
+**菜单整理**：开发过程中曾把设置项集中到设置窗口；最终 0.1.2（Phase 6）按用户要求改为
+**所有设置项全部放在托盘右键菜单**，不再保留单独的设置窗口：
+`显示回收站图标`、`开机自启`、`任务栏对齐守护 ▸`、`立即设置任务栏居中…` 与
+`打开回收站`、`重启资源管理器…`、`打开日志文件夹`、`导出诊断…`、`关于`、`退出` 同在一个菜单里。
+`--selftest-tray-menu` 检查所有设置项/动作都存在，并禁止再出现独立的 `设置…` 入口。
 
 ## 7. 风险登记
 
@@ -449,10 +485,29 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 
 ### Phase 4 · 打磨与发布（✅ 已完成，见 [PHASE4.md](./PHASE4.md)）
 
-设置窗口（原生 Win32）、诊断导出、开机自启、便携版打包（`pack.ps1` → `dist/`）、README。
+设置窗口（原生 Win32；已在 Phase 6 按用户要求移除）、诊断导出、开机自启、便携版打包（`pack.ps1` → `dist/`）、README。
 
 **验收**：便携包解压即用；设置窗口可改所有开关；退出程序不残留；
 诊断文件可直接发出定位问题。
+
+### Phase 5 · 菜单整理、悬停动画对齐与性能优化（✅ 已完成，见 [PHASE5.md](./PHASE5.md)）
+
+- 托盘菜单去重：开发过程中曾把设置项集中到设置窗口（最终 0.1.2 已按用户要求全部放回托盘菜单，见 Phase 6）；
+- 解包 Win11 `Taskbar.View.dll` 的 XBF，按原版 83 ms BrushTransition / 44×40 / 圆角 4 /
+  `#0FFFFFFF` 实现悬停渐显渐隐，图标固定 26 px 不放大；
+- 预乘图标缓存、预计算抗锯齿掩码、按需动画计时器、全屏检测节流、回收站轮询降频、
+  移除逐次轮询的 z 序遍历与悬停日志；
+- 清理未使用代码，`spike/` 移出 workspace，release 重新打包为 0.1.2。
+
+### Phase 6 · 设置全部回归托盘右键菜单（✅ 已完成，见 [PHASE6.md](./PHASE6.md)）
+
+- 删除 `app/src/ui/settings.rs`，移除 `ID_OPEN_SETTINGS`、`--open-settings` 与 `设置…` 入口；
+- `build_tray_menu(cfg, autostart)` 恢复完整菜单：显示回收站图标、开机自启、任务栏对齐守护
+  （关闭/提示/自动修复）、立即设置任务栏居中…、打开回收站、重启资源管理器…、
+  打开日志文件夹、导出诊断…、关于、退出；
+- `--selftest-tray-menu` 改为检查全部设置项/动作都在托盘菜单中，并禁止独立的 `设置…` 入口；
+- 悬停动画与性能优化保持不变；版本 0.1.2，重新打包。
+
 ## 9. 决策记录
 
 | # | 决策 | 结论 |
