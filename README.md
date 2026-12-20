@@ -99,5 +99,5 @@
 | 目录 | 说明 |
 |---|---|
 | `app/` | 主程序（托盘、回收站叠加层、诊断） |
-| `docs/` | 设计与阶段记录（[PLAN.md](./docs/PLAN.md)、[PHASE1.md](./docs/PHASE1.md)、[PHASE4.md](./docs/PHASE4.md)、[PHASE5.md](./docs/PHASE5.md)、[PHASE6.md](./docs/PHASE6.md)） |
+| `docs/` | 设计与阶段记录（[PLAN.md](./docs/PLAN.md)、[PHASE1.md](./docs/PHASE1.md)、[PHASE4.md](./docs/PHASE4.md)、[PHASE5.md](./docs/PHASE5.md)、[PHASE6.md](./docs/PHASE6.md)、[PHASE7.md](./docs/PHASE7.md)） |
 | `spike/` | Phase 0 一次性验证工程，仅作历史证据保留，已从 workspace 排除，不参与正式构建 |

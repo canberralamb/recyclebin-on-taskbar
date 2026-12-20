@@ -508,6 +508,20 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 - `--selftest-tray-menu` 改为检查全部设置项/动作都在托盘菜单中，并禁止独立的 `设置…` 入口；
 - 悬停动画与性能优化保持不变；版本 0.1.2，重新打包。
 
+### Phase 7 · 修复首次启动后悬停图标光标一直转圈（✅ 已完成，见 [PHASE7.md](./PHASE7.md)）
+
+- 根因：Windows 给 shell 启动的 GUI 进程设置的启动反馈光标（`IDC_APPSTARTING`，箭头 + 转圈）。
+  程序在进入消息循环前就装了 250 ms 定时器，`GetMessage` 从未真正阻塞等待输入，
+  系统迟迟不结束反馈状态；点击一次产生真实输入后才会消失；
+- 修复：向本线程投递 `WM_NULL` 并用 `GetMessage(WM_NULL, WM_NULL)` 取出，主动结束启动反馈；
+  因 shell 异步设置反馈光标，启动后前 24 个 tick（约 6 s）每个都重试一次；
+  每个 tick 若光标在叠加层上且仍是 `IDC_APPSTARTING` 则主动 `SetCursor(IDC_ARROW)`；
+  叠加层 / 消息窗口 / 菜单宿主窗口类设置 `IDC_ARROW`，
+  `WM_SETCURSOR` 显式 `SetCursor(IDC_ARROW)` 并返回 `TRUE`；
+- 验证：启动后立刻悬停、光标先停在图标上再启动各 3 次，采样均无 `APPSTARTING`；
+  单元测试 4 passed，三项自检 PASS；
+- 版本保持 0.1.2，重新打包（exe 464,896 字节）。
+
 ## 9. 决策记录
 
 | # | 决策 | 结论 |

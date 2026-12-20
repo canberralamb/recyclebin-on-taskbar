@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, Result, BOOL};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCNE_UPDATEDIR,
     SHCNE_UPDATEITEM, SHCNRF_ShellLevel,
@@ -66,6 +67,8 @@ pub struct App {
     zorder_hook: HWINEVENTHOOK,
     last_fg: HWND,
     last_fs_check: Instant,
+    /// 启动后还需要再执行几次"结束启动反馈光标"（见 `dismiss_startup_feedback`）
+    startup_dismiss_left: u32,
 }
 
 fn menu_add(hmenu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str) {
@@ -166,6 +169,7 @@ impl App {
             zorder_hook: HWINEVENTHOOK(std::ptr::null_mut()),
             last_fg: HWND::default(),
             last_fs_check: Instant::now(),
+            startup_dismiss_left: 24,
         }
     }
 
@@ -501,6 +505,15 @@ impl App {
     // ---------- 事件 ----------
 
     fn on_tick(&mut self, hwnd: HWND) {
+        // 启动反馈光标由 shell 在 CreateProcess 之后异步设置，进程内第一次调用
+        // 可能早于它生效；因此启动后的前几秒（24 × 250 ms）每个 tick 都再结束一次。
+        if self.startup_dismiss_left > 0 {
+            self.startup_dismiss_left -= 1;
+            dismiss_startup_feedback();
+        }
+        for ov in self.overlays.values_mut() {
+            ov.fix_busy_cursor();
+        }
         self.tick = self.tick.wrapping_add(1);
         let full = self.tick % FULL_SCAN_EVERY == 0;
         self.sync_taskbars(full);
@@ -542,6 +555,24 @@ impl App {
                 let _ = SHChangeNotifyDeregister(self.notify_reg);
             }
             self.notify_reg = 0;
+        }
+    }
+}
+
+/// 结束 Windows 的启动反馈光标（`IDC_APPSTARTING`，箭头 + 转圈）。
+///
+/// 由 shell 启动的 GUI 进程会带 `STARTF_FORCEONFEEDBACK`。微软文档说系统在进程
+/// **第一次调用 `GetMessage`** 后关闭反馈光标；但反馈状态是 shell 在 `CreateProcess`
+/// 之后异步设置的，第一次 `GetMessage` 可能早于它生效，之后系统不再理会后续调用，
+/// 反馈光标只能等兜底超时（实测约 3–5 s）才消失，表现为首次悬停图标时一直转圈。
+/// 向本线程投递一条 `WM_NULL` 并用 `GetMessage` 取出它，再次告知系统"启动完成"
+/// （仅 `PeekMessage` 不够）；启动后的前几个 tick 会重复调用以覆盖这个竞态。
+fn dismiss_startup_feedback() {
+    unsafe {
+        if PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0)).is_ok() {
+            let mut msg = MSG::default();
+            // 只取 WM_NULL，避免误吞其它待处理消息；刚投递的消息已在队列里，不会阻塞
+            let _ = GetMessageW(&mut msg, None, WM_NULL, WM_NULL);
         }
     }
 }
@@ -665,6 +696,8 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
             lpfnWndProc: Some(msg_proc),
             hInstance: HINSTANCE(hinst.0),
             lpszClassName: pcw(&cls),
+            // 给窗口类一个标准箭头光标，避免客户区光标落回系统默认值。
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
@@ -744,6 +777,9 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
 
         SetTimer(Some(hwnd), TIMER_ID, TIMER_MS, None);
         crate::logi!("已启动：任务栏数量={}", app.overlays.len());
+
+        // 告知系统"启动完成"，立刻结束启动反馈光标（之后的前几个 tick 还会重试）
+        dismiss_startup_feedback();
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {

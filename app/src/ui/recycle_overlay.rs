@@ -85,7 +85,9 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         WM_SETCURSOR => {
             // 光标进入时 Windows 必发 WM_SETCURSOR，用它即时点亮悬停态
             ov.update_hover_from_cursor();
-            DefWindowProcW(hwnd, msg, wp, lp)
+            // 显式设回标准箭头，不把光标交给 DefWindowProc 的默认处理。
+            set_arrow_cursor();
+            LRESULT(1)
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP => {
             // 点击统一由 poll_input 处理（本机实测按钮消息不投递到叠加层），
@@ -161,12 +163,24 @@ fn ensure_class() -> Result<()> {
             lpfnWndProc: Some(overlay_proc),
             hInstance: HINSTANCE(hinst.0),
             lpszClassName: pcw(&cls),
+            // 给窗口类一个标准箭头光标，避免 hCursor 为 NULL 时客户区光标
+            // 落回系统默认值（可能残留忙碌/启动反馈光标）。
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
     }
     CLASS_READY.with(|c| *c.borrow_mut() = true);
     Ok(())
+}
+
+/// 把光标设为标准箭头（叠加层客户区唯一应有的光标）。
+fn set_arrow_cursor() {
+    unsafe {
+        if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+            SetCursor(Some(arrow));
+        }
+    }
 }
 
 impl Overlay {
@@ -534,6 +548,27 @@ impl Overlay {
                 self.pressed = false;
             }
             self.sync_plate();
+        }
+    }
+
+    /// 光标停在叠加层上时，若系统仍显示启动反馈光标（箭头 + 转圈），
+    /// 主动把它改回标准箭头。用于覆盖"叠加层在静止的光标下方出现"这种
+    /// 不会触发新的 `WM_SETCURSOR` 的情况。
+    pub fn fix_busy_cursor(&mut self) {
+        if !self.shown || !self.hover {
+            return;
+        }
+        unsafe {
+            let mut ci = CURSORINFO {
+                cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetCursorInfo(&mut ci).is_ok() {
+                let busy = LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default();
+                if ci.hCursor == busy {
+                    set_arrow_cursor();
+                }
+            }
         }
     }
 

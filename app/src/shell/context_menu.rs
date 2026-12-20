@@ -32,6 +32,8 @@ fn menu_host() -> Option<HWND> {
             lpfnWndProc: Some(host_proc),
             hInstance: HINSTANCE(hinst.0),
             lpszClassName: crate::util::pcw(&cls),
+            // 给窗口类一个标准箭头光标，避免客户区光标落回系统默认值。
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             ..Default::default()
         };
         RegisterClassW(&wc);
