@@ -1,0 +1,88 @@
+[1797938157] helper attached pid=26316
+[1797938157] hook installed at 0x7ff8e6d9a780 detour=0x7ff898b81540 trampoline=0x9e0000 orig=[40, 53, 48, 83, ec, 20, 49, 8b, d8, 48, 89, 54, 24, 30]
+[1797938157] active: width=100 owner=13504
+[1797938328] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797938328] hook restored at 0x7ff8e6d9a780
+[1797938328] restored and unhooked; unloading helper
+[1797938374] helper attached pid=26316
+[1797938374] hook installed at 0x7ff8e6d9a780 detour=0x7ff85a8c1540 trampoline=0x25a0000 orig=[40, 53, 48, 83, ec, 20, 49, 8b, d8, 48, 89, 54, 24, 30]
+[1797938374] active: width=100 owner=13504
+[1797938424] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797938424] hook restored at 0x7ff8e6d9a780
+[1797938424] restored and unhooked; unloading helper
+[1797938456] helper attached pid=43828
+[1797938456] Taskbar.View.dll not loaded
+[1797938835] helper attached pid=32116
+[1797938836] hook installed at 0x7ff853a9a780 detour=0x7ff8cbe21540 trampoline=0x518b0000 orig=[40, 53, 48, 83, ec, 20, 49, 8b, d8, 48, 89, 54, 24, 30]
+[1797938836] active: width=100 owner=13504
+[1797939112] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939112] hook restored at 0x7ff853a9a780
+[1797939112] restored and unhooked; unloading helper
+[1797939122] helper attached pid=32116
+[1797939122] hook installed at 0x7ff853ac3fcc detour=0x7ff8cbe21540 trampoline=0x800000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939122] active: width=100 owner=13504
+[1797939153] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939153] hook restored at 0x7ff853ac3fcc
+[1797939153] restored and unhooked; unloading helper
+[1797939154] helper attached pid=35552
+[1797939162] Taskbar.View.dll not loaded after 8s
+[1797939265] helper attached pid=44624
+[1797939296] hook installed at 0x7ff85c923fcc detour=0x7ff900aa1540 trampoline=0x58d0000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939296] active: width=100 owner=13504
+[1797939296] measure hit #1 this=0x69669860
+[1797939376] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939376] hook restored at 0x7ff85c923fcc
+[1797939376] restored and unhooked; unloading helper
+[1797939386] helper attached pid=4812
+[1797939417] hook installed at 0x7ff856713fcc detour=0x7ff901fa1540 trampoline=0x584d0000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939417] active: width=100 owner=13504
+[1797939417] measure hit #1 this=0x6543dc70
+[1797939417] QI IFrameworkElement failed at 0x6543dca8: hr=0x80004002 out=0x0
+[1797939417] QI IFrameworkElement failed at 0x6543dca8: hr=0x80004002 out=0x0
+[1797939565] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939565] hook restored at 0x7ff856713fcc
+[1797939565] restored and unhooked; unloading helper
+[1797939573] helper attached pid=4348
+[1797939604] hook installed at 0x7ff856713fcc detour=0x7ff900be1540 trampoline=0x10ee0000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939604] active: width=100 owner=13504
+[1797939604] measure hit #1 this=0x65321fb0
+[1797939645] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939645] hook restored at 0x7ff856713fcc
+[1797939645] restored and unhooked; unloading helper
+[1797939653] helper attached pid=3356
+[1797939683] hook installed at 0x7ff856713fcc detour=0x7ff900b01540 trampoline=0x52160000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939683] active: width=100 owner=13504
+[1797939684] measure hit #1 this=0x67992020
+[1797939684] apply_one: no IFrameworkElement for 0x67992020
+[1797939684] apply_one: no IFrameworkElement for 0x67992020
+[1797939759] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939759] hook restored at 0x7ff856713fcc
+[1797939759] restored and unhooked; unloading helper
+[1797939779] helper attached pid=44016
+[1797939780] hook installed at 0x7ff856713fcc detour=0x7ff8fe7a1540 trampoline=0xbbe0000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939780] active: width=100 owner=13504
+[1797939780] measure hit #1 this=0x6129fb50
+[1797939780] apply_one: no IFrameworkElement for 0x6129fb50
+[1797939780] apply_one: no IFrameworkElement for 0x6129fb50
+[1797939780] apply_one: no IFrameworkElement for 0x6129fb50
+[1797939785] apply_one: no IFrameworkElement for 0x6129fb50
+[1797939790] apply_one: no IFrameworkElement for 0x6129fb50
+[1797939853] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939853] hook restored at 0x7ff856713fcc
+[1797939853] restored and unhooked; unloading helper
+[1797939861] helper attached pid=2596
+[1797939862] hook installed at 0x7ff85f2f3fcc detour=0x7ff8fdf61540 trampoline=0x588b0000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939862] active: width=100 owner=13504
+[1797939862] measure hit #1 this=0x66a72ea0
+[1797939862] apply_one: no IFrameworkElement for 0x66a72ea0
+[1797939862] apply_one: no IFrameworkElement for 0x66a72ea0
+[1797939864] apply_one: no IFrameworkElement for 0x66a72ea0
+[1797939869] apply_one: no IFrameworkElement for 0x66a72ea0
+[1797939921] restore requested: uninstall=true enabled=false owner=13504 alive=true
+[1797939921] hook restored at 0x7ff85f2f3fcc
+[1797939921] restored and unhooked; unloading helper
+[1797939930] helper attached pid=19128
+[1797939931] hook installed at 0x7ff856d83fcc detour=0x7ff8fc3a1540 trampoline=0x3390000 orig=[48, 89, 5c, 24, 10, 48, 89, 74, 24, 18, 55, 57, 41, 56]
+[1797939931] active: width=100 owner=13504
+[1797939932] measure hit #1 this=0x5f879050
+[1797939932] debug QI IUnknown at +0x38: hr=0x0 out=0x5f879068

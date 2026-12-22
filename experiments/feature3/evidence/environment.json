@@ -1,0 +1,62 @@
+{
+  "timestamp": "2026-12-22T19:48:50.0565972+08:00",
+  "os": {
+    "Caption": "Microsoft Windows 11 家庭中文版",
+    "Version": "10.0.26100",
+    "BuildNumber": "26100",
+    "OSArchitecture": "64 位"
+  },
+  "current_version": {
+    "DisplayVersion": "24H2",
+    "CurrentBuild": "26100",
+    "UBR": 1301
+  },
+  "taskbar_view": {
+    "path": "C:\\Windows\\SystemApps\\MicrosoftWindows.Client.Core_cw5n1h2txyewy\\Taskbar.View.dll",
+    "version": "2124.16705.20.0",
+    "length": 8810496,
+    "last_write": "2026-09-02T09:14:01.2897344+08:00"
+  },
+  "taskbar_alignment": {
+    "TaskbarAl": null,
+    "TaskbarSi": null,
+    "TaskbarDa": 0,
+    "ShowTaskViewButton": 1
+  },
+  "app_config": {
+    "ShowRecycleBin": 1,
+    "ShowBinSize": 1,
+    "AlignGuard": 1,
+    "AlignPromptCooldownSecs": 600,
+    "CleanupDays": 0
+  },
+  "monitors": [
+    {
+      "device": "\\\\.\\DISPLAY1",
+      "primary": true,
+      "bounds": "{X=0,Y=0,Width=2560,Height=1440}",
+      "working": "{X=0,Y=0,Width=2560,Height=1392}"
+    }
+  ],
+  "dpi": {
+    "AppliedDPI": 96
+  },
+  "processes": [
+    {
+      "Id": 29692,
+      "ProcessName": "explorer",
+      "Path": "C:\\Windows\\Explorer.EXE"
+    },
+    {
+      "Id": 14788,
+      "ProcessName": "TranslucentTB",
+      "Path": "C:\\Program Files\\WindowsApps\\28017CharlesMilette.TranslucentTB_2026.4.0.0_x64__v826wp6bftszj\\TranslucentTB.exe"
+    }
+  ],
+  "security": [
+    {
+      "displayName": "Windows Defender",
+      "productState": 393472
+    }
+  ]
+}

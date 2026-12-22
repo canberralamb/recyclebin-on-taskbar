@@ -1,0 +1,83 @@
+
+TimeCreated      : 2026/12/22 19:45:50
+Id               : 1001
+ProviderName     : Windows Error Reporting
+LevelDisplayName : 信息
+Message          : 故障存储段 1488015679164109342，类型 5
+                   事件名称: BEX64
+                   响应: 不可用
+                   Cab ID: 0
+
+                   问题签名:
+                   P1: Explorer.EXE
+                   P2: 10.0.26100.1301
+                   P3: 570046f0
+                   P4: ucrtbase.dll
+                   P5: 10.0.26100.863
+                   P6: a51207be
+                   P7: 00000000000a514e
+                   P8: c0000409
+                   P9: 0000000000000007
+                   P10:
+
+                   附加文件:
+                   \\?\C:\ProgramData\Microsoft\Windows\WER\Temp\WER.5beec67b-6a88-4d6a-a785-44012814dd1a.tmp.WERInternalMetadata.xml
+
+                   可在此处获取这些文件:
+                   \\?\C:\ProgramData\Microsoft\Windows\WER\ReportArchive\AppCrash_Explorer.EXE_762e1115b3b5f118a1f1f2a1a5adf818152c254_d1855358_0430545b-9c80-4898-9699-c1b6102a6f6d
+
+                   分析符号:
+                   重新检查解决方案: 0
+                   报告 ID: 057b63da-4ce6-4b60-80e1-56d153941747
+                   报告状态: 268435456
+                   哈希存储段: 0180e5de37c638c874a67e6058c9d21e
+                   Cab GUID: 0
+
+TimeCreated      : 2026/12/22 19:45:39
+Id               : 1001
+ProviderName     : Windows Error Reporting
+LevelDisplayName : 信息
+Message          : 故障存储段 ，类型 0
+                   事件名称: BEX64
+                   响应: 不可用
+                   Cab ID: 0
+
+                   问题签名:
+                   P1: Explorer.EXE
+                   P2: 10.0.26100.1301
+                   P3: 570046f0
+                   P4: ucrtbase.dll
+                   P5: 10.0.26100.863
+                   P6: a51207be
+                   P7: 00000000000a514e
+                   P8: c0000409
+                   P9: 0000000000000007
+                   P10:
+
+                   附加文件:
+
+                   可在此处获取这些文件:
+                   \\?\C:\ProgramData\Microsoft\Windows\WER\ReportQueue\AppCrash_Explorer.EXE_762e1115b3b5f118a1f1f2a1a5adf818152c254_d1855358_0430545b-9c80-4898-9699-c1b6102a6f6d
+
+                   分析符号:
+                   重新检查解决方案: 0
+                   报告 ID: 057b63da-4ce6-4b60-80e1-56d153941747
+                   报告状态: 4
+                   哈希存储段:
+                   Cab GUID: 0
+
+TimeCreated      : 2026/12/22 19:45:32
+Id               : 1000
+ProviderName     : Application Error
+LevelDisplayName : 错误
+Message          : 出错应用程序名称： Explorer.EXE，版本： 10.0.26100.1301，时间戳： 0x570046f0
+                   出错模块名称： ucrtbase.dll， 版本： 10.0.26100.863，时间戳： 0xa51207be
+                   异常代码： 0xc0000409
+                   错误偏移： 0x00000000000a514e
+                   出错进程 ID： 0x4AB8
+                   出错应用程序开始时间： 0x1DD9209F2365B54
+                   Faulting 应用程序路径： C:\Windows\Explorer.EXE
+                   Faulting 模块路径： C:\Windows\System32\ucrtbase.dll
+                   Report ID： 057b63da-4ce6-4b60-80e1-56d153941747
+                   Faulting 包全名：
+                   Faulting 程序包相对应用程序 ID：  个
