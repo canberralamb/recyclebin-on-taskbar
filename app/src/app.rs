@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use windows::core::{PCWSTR, Result, BOOL};
 use windows::Win32::Foundation::*;
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
     SHChangeNotifyDeregister, SHChangeNotifyEntry, SHChangeNotifyRegister, SHCNE_UPDATEDIR,
@@ -18,9 +20,12 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, AlignGuard, Config};
 use crate::platform::{fullscreen, startup, taskbar};
-use crate::shell::{ops, recycle_state};
+use crate::shell::cleanup::{self, CleanupReport};
+use crate::shell::ops;
+use crate::shell::recycle_state::{self, BinStatus};
 use crate::tray::Tray;
 use crate::ui::recycle_overlay::{Overlay, WM_RELAYOUT};
+use crate::ui::size_label;
 use crate::util::{data_dir, pcw, w};
 
 pub const TRAY_MSG: u32 = WM_APP + 1;
@@ -32,6 +37,7 @@ pub const BIN_RESULT_MSG: u32 = WM_APP + 3;
 pub const ZORDER_MSG: u32 = WM_APP + 4;
 /// 外部改写了注册表配置，让运行中的实例重新加载并重排
 pub const RELOAD_CONFIG_MSG: u32 = WM_APP + 5;
+pub const CLEANUP_RESULT_MSG: u32 = WM_APP + 7;
 const SHCN_MSG: u32 = WM_APP + 10;
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 250;
@@ -41,6 +47,7 @@ const FULL_SCAN_EVERY: u32 = 40; // 40 × 250ms = 10s（explorer 重启由 Taskb
 
 pub(crate) const ID_SHOW_BIN: usize = 100;
 pub(crate) const ID_AUTOSTART: usize = 101;
+pub(crate) const ID_SHOW_BIN_SIZE: usize = 102;
 pub(crate) const ID_ALIGN_OFF: usize = 110;
 pub(crate) const ID_ALIGN_PROMPT: usize = 111;
 pub(crate) const ID_ALIGN_AUTO: usize = 112;
@@ -51,12 +58,17 @@ pub(crate) const ID_OPEN_LOG: usize = 122;
 pub(crate) const ID_ABOUT: usize = 130;
 pub(crate) const ID_EXIT: usize = 199;
 pub(crate) const ID_EXPORT_DIAG: usize = 181;
+pub(crate) const ID_CLEANUP_OFF: usize = 140;
+pub(crate) const ID_CLEANUP_7: usize = 141;
+pub(crate) const ID_CLEANUP_30: usize = 142;
+pub(crate) const ID_CLEANUP_90: usize = 143;
+pub(crate) const ID_CLEANUP_NOW: usize = 144;
 
 pub struct App {
     cfg: Rc<RefCell<Config>>,
     overlays: HashMap<isize, Box<Overlay>>,
     tray: Option<Tray>,
-    bin_empty: bool,
+    bin: BinStatus,
     last_align_warn: Option<Instant>,
     taskbar_msg: u32,
     notify_reg: u32,
@@ -64,6 +76,7 @@ pub struct App {
     left_aligned: bool,
     input_timer_on: bool,
     bin_query_in_flight: bool,
+    cleanup_in_flight: bool,
     zorder_hook: HWINEVENTHOOK,
     last_fg: HWND,
     last_fs_check: Instant,
@@ -96,6 +109,16 @@ pub(crate) fn build_tray_menu(cfg: &Config, autostart: bool) -> Option<HMENU> {
         ID_SHOW_BIN,
         "显示回收站图标",
     );
+    menu_add(
+        hmenu,
+        if cfg.show_bin_size {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        },
+        ID_SHOW_BIN_SIZE,
+        "显示回收站占用空间",
+    );
     menu_add(hmenu, MF_SEPARATOR, 0, "");
     menu_add(
         hmenu,
@@ -107,6 +130,39 @@ pub(crate) fn build_tray_menu(cfg: &Config, autostart: bool) -> Option<HMENU> {
         ID_AUTOSTART,
         "开机自启",
     );
+
+    let cleanup_sub = unsafe { CreatePopupMenu() }.unwrap_or_default();
+    for (id, days, label) in [
+        (ID_CLEANUP_OFF, 0u32, "关闭"),
+        (ID_CLEANUP_7, 7, "保留 7 天"),
+        (ID_CLEANUP_30, 30, "保留 30 天"),
+        (ID_CLEANUP_90, 90, "保留 90 天"),
+    ] {
+        menu_add(
+            cleanup_sub,
+            if cfg.cleanup_days == days {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING
+            },
+            id,
+            label,
+        );
+    }
+    if cfg.cleanup_days > 0 {
+        menu_add(cleanup_sub, MF_SEPARATOR, 0, "");
+        menu_add(cleanup_sub, MF_STRING, ID_CLEANUP_NOW, "立即清理一次…");
+        if cfg.last_cleanup_date != 0 {
+            let status = format!(
+                "上次清理：{}（删除 {}，失败 {}）",
+                cleanup::format_date_key(cfg.last_cleanup_date),
+                cfg.last_cleanup_deleted,
+                cfg.last_cleanup_failed
+            );
+            menu_add(cleanup_sub, MF_STRING | MF_GRAYED, 0, &status);
+        }
+    }
+    menu_add(hmenu, MF_POPUP, cleanup_sub.0 as usize, "自动清理");
 
     let sub = unsafe { CreatePopupMenu() }.unwrap_or_default();
     menu_add(
@@ -158,7 +214,7 @@ impl App {
             cfg,
             overlays: HashMap::new(),
             tray: None,
-            bin_empty: false,
+            bin: BinStatus::default(),
             last_align_warn: None,
             taskbar_msg: 0,
             notify_reg: 0,
@@ -166,6 +222,7 @@ impl App {
             left_aligned: config::is_taskbar_left_aligned(),
             input_timer_on: false,
             bin_query_in_flight: false,
+            cleanup_in_flight: false,
             zorder_hook: HWINEVENTHOOK(std::ptr::null_mut()),
             last_fg: HWND::default(),
             last_fs_check: Instant::now(),
@@ -237,7 +294,7 @@ impl App {
                             ov.layout();
                         }
                     }
-                    None => match Overlay::create(info, self.cfg.clone(), self.bin_empty) {
+                    None => match Overlay::create(info, self.cfg.clone(), self.bin) {
                         Ok(mut ov) => {
                             ov.set_suppressed(self.left_aligned);
                             self.overlays.insert(key, ov);
@@ -302,38 +359,175 @@ impl App {
         self.bin_query_in_flight = true;
         let target = hwnd.0 as isize;
         std::thread::spawn(move || {
-            let state = recycle_state::is_empty_opt();
+            let state = recycle_state::query();
             // tag: 0 = 空, 1 = 非空, 2 = 查询失败（保持现状）
-            let tag = match state {
-                Some(true) => 0usize,
-                Some(false) => 1,
-                None => 2,
+            let (tag, size) = match state {
+                Some(s) if s.empty => (0usize, s.size),
+                Some(s) => (1, s.size),
+                None => (2, 0),
             };
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(target as *mut core::ffi::c_void)),
                     BIN_RESULT_MSG,
                     WPARAM(tag),
-                    LPARAM(0),
+                    LPARAM(size as isize),
                 );
             }
         });
     }
 
-    fn apply_bin_result(&mut self, tag: usize) {
+    fn apply_bin_result(&mut self, tag: usize, size: i64) {
         self.bin_query_in_flight = false;
         if tag == 2 {
             return;
         }
         let empty = tag == 0;
-        if empty == self.bin_empty {
+        let size = size.max(0);
+        if empty == self.bin.empty && size == self.bin.size {
             return;
         }
-        self.bin_empty = empty;
+        self.bin = BinStatus {
+            empty,
+            count: if empty { 0 } else { self.bin.count.max(1) },
+            size,
+        };
         for ov in self.overlays.values_mut() {
-            ov.set_bin_empty(empty);
+            ov.set_bin_state(empty, size);
         }
-        crate::logi!("回收站状态变化: empty={empty}");
+        crate::logi!("回收站状态变化: empty={empty} size={size}");
+    }
+
+    // ---------- 自动清理 ----------
+
+    fn maybe_run_cleanup(&mut self, hwnd: HWND) {
+        let (days, last_date) = {
+            let cfg = self.cfg.borrow();
+            (cfg.cleanup_days, cfg.last_cleanup_date)
+        };
+        if days == 0 || self.cleanup_in_flight {
+            return;
+        }
+        let now = unsafe { GetLocalTime() };
+        if cleanup::is_due(last_date, now) {
+            self.start_cleanup(hwnd, days, false);
+        }
+    }
+
+    fn start_cleanup(&mut self, hwnd: HWND, days: u32, manual: bool) {
+        if self.cleanup_in_flight {
+            if manual {
+                ops::info(hwnd, "清理正在进行中，请稍候。", "recyclebin-on-taskbar");
+            }
+            return;
+        }
+        self.cleanup_in_flight = true;
+        let target = hwnd.0 as isize;
+        crate::logi!("开始清理回收站：保留 {days} 天（manual={manual}）");
+        std::thread::spawn(move || {
+            let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+            let result = cleanup::cleanup_older_than(days);
+            if com.is_ok() {
+                unsafe { CoUninitialize() };
+            }
+            let boxed: Box<std::result::Result<CleanupReport, String>> = Box::new(result);
+            let ptr = Box::into_raw(boxed) as isize;
+            let posted = unsafe {
+                PostMessageW(
+                    Some(HWND(target as *mut core::ffi::c_void)),
+                    CLEANUP_RESULT_MSG,
+                    WPARAM(manual as usize),
+                    LPARAM(ptr),
+                )
+            }
+            .is_ok();
+            if !posted {
+                unsafe {
+                    drop(Box::from_raw(
+                        ptr as *mut std::result::Result<CleanupReport, String>,
+                    ));
+                }
+            }
+        });
+    }
+
+    fn on_cleanup_result(
+        &mut self,
+        hwnd: HWND,
+        manual: bool,
+        result: std::result::Result<CleanupReport, String>,
+    ) {
+        self.cleanup_in_flight = false;
+        let today = cleanup::date_key(unsafe { GetLocalTime() });
+        match result {
+            Ok(report) => {
+                {
+                    let mut cfg = self.cfg.borrow_mut();
+                    cfg.last_cleanup_date = today;
+                    cfg.last_cleanup_deleted = report.deleted.min(u32::MAX as usize) as u32;
+                    cfg.last_cleanup_failed = report.failed.min(u32::MAX as usize) as u32;
+                    cfg.save();
+                }
+                crate::logi!(
+                    "清理完成：候选={} 删除={} 无日期跳过={} 失败={} 释放={} 中止={}",
+                    report.candidates,
+                    report.deleted,
+                    report.skipped_unknown,
+                    report.failed,
+                    report.freed_bytes,
+                    report.aborted
+                );
+                if report.deleted > 0 {
+                    self.request_bin_refresh(hwnd);
+                }
+                if manual {
+                    ops::info(
+                        hwnd,
+                        &format!(
+                            "清理完成。\n\n符合条件：{} 项\n已永久删除：{} 项\n无删除时间而跳过：{} 项\n删除失败：{} 项\n释放空间：{}",
+                            report.candidates,
+                            report.deleted,
+                            report.skipped_unknown,
+                            report.failed,
+                            size_label::format_size(report.freed_bytes)
+                        ),
+                        "recyclebin-on-taskbar",
+                    );
+                } else if report.deleted > 0 || report.failed > 0 {
+                    if let Some(tray) = &self.tray {
+                        tray.balloon(
+                            "自动清理完成",
+                            &format!(
+                                "已永久删除 {} 项，释放 {}；失败 {} 项。",
+                                report.deleted,
+                                size_label::format_size(report.freed_bytes),
+                                report.failed
+                            ),
+                            report.failed > 0,
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                {
+                    let mut cfg = self.cfg.borrow_mut();
+                    cfg.last_cleanup_date = today;
+                    cfg.last_cleanup_deleted = 0;
+                    cfg.last_cleanup_failed = 1;
+                    cfg.save();
+                }
+                crate::logw!("清理失败: {e}");
+                if manual {
+                    ops::info(
+                        hwnd,
+                        &format!("清理失败：\n\n{e}"),
+                        "recyclebin-on-taskbar",
+                    );
+                } else if let Some(tray) = &self.tray {
+                    tray.balloon("自动清理失败", &e, true);
+                }
+            }
+        }
     }
 
     fn relayout_all(&mut self) {
@@ -437,6 +631,69 @@ impl App {
                 }
                 crate::logi!("显示回收站图标: {show}");
             }
+            ID_SHOW_BIN_SIZE => {
+                let mut cfg = self.cfg.borrow_mut();
+                cfg.show_bin_size = !cfg.show_bin_size;
+                cfg.save();
+                let show = cfg.show_bin_size;
+                drop(cfg);
+                for ov in self.overlays.values_mut() {
+                    ov.reload_config();
+                }
+                crate::logi!("显示回收站占用空间: {show}");
+            }
+            ID_CLEANUP_OFF => {
+                {
+                    let mut cfg = self.cfg.borrow_mut();
+                    cfg.cleanup_days = 0;
+                    cfg.save();
+                }
+                crate::logi!("自动清理已关闭");
+            }
+            ID_CLEANUP_7 | ID_CLEANUP_30 | ID_CLEANUP_90 => {
+                let days = match id {
+                    ID_CLEANUP_7 => 7,
+                    ID_CLEANUP_30 => 30,
+                    _ => 90,
+                };
+                let was = self.cfg.borrow().cleanup_days;
+                if was == days {
+                    return;
+                }
+                let msg = format!(
+                    "将自动清理回收站中删除时间超过 {days} 天的项目。\n\n这些项目会被永久删除，无法撤销。\n\n每天 03:00 检查一次；错过会在下次启动或唤醒后补跑。\n\n启用自动清理吗？"
+                );
+                if !ops::confirm(hwnd, &msg, "recyclebin-on-taskbar") {
+                    return;
+                }
+                {
+                    let mut cfg = self.cfg.borrow_mut();
+                    cfg.cleanup_days = days;
+                    if was == 0 {
+                        // 首次启用从下一个计划时间开始，避免刚打开就立即删除。
+                        cfg.last_cleanup_date = cleanup::date_key(unsafe { GetLocalTime() });
+                    }
+                    cfg.save();
+                }
+                crate::logi!("自动清理保留天数: {days}");
+            }
+            ID_CLEANUP_NOW => {
+                let days = self.cfg.borrow().cleanup_days;
+                if days == 0 {
+                    ops::info(
+                        hwnd,
+                        "请先在「自动清理」中选择保留 7/30/90 天。",
+                        "recyclebin-on-taskbar",
+                    );
+                    return;
+                }
+                let msg = format!(
+                    "将永久删除回收站中删除时间超过 {days} 天的项目，无法撤销。\n\n现在开始清理吗？"
+                );
+                if ops::confirm(hwnd, &msg, "recyclebin-on-taskbar") {
+                    self.start_cleanup(hwnd, days, true);
+                }
+            }
             ID_AUTOSTART => {
                 let want = !startup::is_enabled();
                 let ok = startup::set_enabled(want);
@@ -527,6 +784,7 @@ impl App {
                 self.request_bin_refresh(hwnd);
             }
             self.check_alignment(hwnd);
+            self.maybe_run_cleanup(hwnd);
         }
     }
 
@@ -635,7 +893,18 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         BIN_RESULT_MSG => {
-            app.apply_bin_result(wp.0);
+            app.apply_bin_result(wp.0, lp.0 as i64);
+            LRESULT(0)
+        }
+        CLEANUP_RESULT_MSG => {
+            let manual = wp.0 != 0;
+            let ptr = lp.0 as *mut std::result::Result<CleanupReport, String>;
+            let result = if ptr.is_null() {
+                Err("清理结果为空".to_string())
+            } else {
+                unsafe { *Box::from_raw(ptr) }
+            };
+            app.on_cleanup_result(hwnd, manual, result);
             LRESULT(0)
         }
         ZORDER_MSG => {
@@ -649,6 +918,7 @@ unsafe extern "system" fn msg_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             crate::logi!("外部配置变更，重新加载");
             *app.cfg.borrow_mut() = loaded;
             app.relayout_all();
+            app.maybe_run_cleanup(hwnd);
             LRESULT(0)
         }
         SHOW_MENU_MSG => {
@@ -757,6 +1027,7 @@ pub fn run(cfg: Config, silent: bool) -> Result<()> {
             }
             None => crate::logw!("托盘图标创建失败（功能仍可用）"),
         }
+        app.maybe_run_cleanup(hwnd);
 
         // 回收站变化订阅
         let entry = SHChangeNotifyEntry {

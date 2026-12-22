@@ -38,17 +38,30 @@ impl AlignGuard {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub show_recycle_bin: bool,
+    /// 在回收站图标旁显示当前占用空间
+    pub show_bin_size: bool,
     pub align_guard: AlignGuard,
     /// 触发警告后静默期（秒），避免反复弹气泡
     pub align_prompt_cooldown_secs: u32,
+    /// 自动清理保留天数：0=关闭，7/30/90
+    pub cleanup_days: u32,
+    /// 上次执行自动/手动清理的本地日期（YYYYMMDD）
+    pub last_cleanup_date: u32,
+    pub last_cleanup_deleted: u32,
+    pub last_cleanup_failed: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             show_recycle_bin: true,
+            show_bin_size: true,
             align_guard: AlignGuard::Prompt,
             align_prompt_cooldown_secs: 600,
+            cleanup_days: 0,
+            last_cleanup_date: 0,
+            last_cleanup_deleted: 0,
+            last_cleanup_failed: 0,
         }
     }
 }
@@ -60,6 +73,9 @@ impl Config {
         if reg_u32(HKEY_CURRENT_USER, CFG_KEY, "ShowRecycleBin").is_none() {
             if let Some(v) = reg_u32(HKEY_CURRENT_USER, LEGACY_CFG_KEY, "ShowRecycleBin") {
                 c.show_recycle_bin = v != 0;
+                if let Some(v) = reg_u32(HKEY_CURRENT_USER, LEGACY_CFG_KEY, "ShowBinSize") {
+                    c.show_bin_size = v != 0;
+                }
                 if let Some(v) = reg_u32(HKEY_CURRENT_USER, LEGACY_CFG_KEY, "AlignGuard") {
                     c.align_guard = AlignGuard::from_u32(v);
                 }
@@ -76,11 +92,29 @@ impl Config {
         if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "ShowRecycleBin") {
             c.show_recycle_bin = v != 0;
         }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "ShowBinSize") {
+            c.show_bin_size = v != 0;
+        }
         if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "AlignGuard") {
             c.align_guard = AlignGuard::from_u32(v);
         }
         if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "AlignPromptCooldownSecs") {
             c.align_prompt_cooldown_secs = v.clamp(30, 86_400);
+        }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "CleanupDays") {
+            c.cleanup_days = match v {
+                7 | 30 | 90 => v,
+                _ => 0,
+            };
+        }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "LastCleanupDate") {
+            c.last_cleanup_date = v;
+        }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "LastCleanupDeleted") {
+            c.last_cleanup_deleted = v;
+        }
+        if let Some(v) = reg_u32(HKEY_CURRENT_USER, CFG_KEY, "LastCleanupFailed") {
+            c.last_cleanup_failed = v;
         }
         c
     }
@@ -95,6 +129,12 @@ impl Config {
         let _ = reg_set_u32(
             HKEY_CURRENT_USER,
             CFG_KEY,
+            "ShowBinSize",
+            self.show_bin_size as u32,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
             "AlignGuard",
             self.align_guard.as_u32(),
         );
@@ -103,6 +143,30 @@ impl Config {
             CFG_KEY,
             "AlignPromptCooldownSecs",
             self.align_prompt_cooldown_secs,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
+            "CleanupDays",
+            self.cleanup_days,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
+            "LastCleanupDate",
+            self.last_cleanup_date,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
+            "LastCleanupDeleted",
+            self.last_cleanup_deleted,
+        );
+        let _ = reg_set_u32(
+            HKEY_CURRENT_USER,
+            CFG_KEY,
+            "LastCleanupFailed",
+            self.last_cleanup_failed,
         );
     }
 }

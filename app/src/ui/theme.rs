@@ -66,4 +66,16 @@ impl Theme {
     pub fn drop_plate(&self) -> [u8; 4] {
         premul(self.accent, if self.dark { 70 } else { 60 })
     }
+
+    /// 任务栏文字颜色（直通 RGB + alpha）。
+    ///
+    /// 对齐 WinUI 的 `TextFillColorPrimaryBrush`：深色主题纯白，浅色主题
+    /// 89% 黑（#E4000000）。实际渲染时再与文字灰度覆盖率相乘。
+    pub fn text_primary(&self) -> ([u8; 3], u8) {
+        if self.dark {
+            ([255, 255, 255], 255)
+        } else {
+            ([0, 0, 0], 0xE4)
+        }
+    }
 }

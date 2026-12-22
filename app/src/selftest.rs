@@ -5,13 +5,14 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
 };
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{OleGetClipboard, CF_HDROP};
 use windows::Win32::UI::Shell::DROPFILES;
 
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::shell::{drop_target, recycle_state};
+use crate::shell::{cleanup, drop_target, recycle_state};
 use crate::util::{pcw, w};
 
 const MARKER: &[u8] = b"recyclebin-on-taskbar selftest payload";
@@ -273,7 +274,12 @@ pub fn run_tray_menu_selftest() -> bool {
     let all = out.join("\n");
     let checks = [
         ("显示回收站图标", "设置：显示图标"),
+        ("显示回收站占用空间", "设置：显示占用空间"),
         ("开机自启", "设置：开机自启"),
+        ("自动清理", "设置：自动清理"),
+        ("保留 7 天", "自动清理选项"),
+        ("保留 30 天", "自动清理选项"),
+        ("保留 90 天", "自动清理选项"),
         ("任务栏对齐守护", "设置：对齐守护"),
         ("关闭", "对齐守护选项"),
         ("提示", "对齐守护选项"),
@@ -302,6 +308,146 @@ pub fn run_tray_menu_selftest() -> bool {
         );
         ok &= !found;
     }
+
+    // 自动清理启用时还应出现“立即清理一次…”与上次结果。
+    let mut enabled_cfg = cfg.clone();
+    enabled_cfg.cleanup_days = 7;
+    enabled_cfg.last_cleanup_date = 20261222;
+    enabled_cfg.last_cleanup_deleted = 2;
+    enabled_cfg.last_cleanup_failed = 0;
+    if let Some(menu) = crate::app::build_tray_menu(&enabled_cfg, false) {
+        let mut enabled_out = Vec::new();
+        dump_menu(menu, 0, &mut enabled_out);
+        unsafe {
+            let _ = DestroyMenu(menu);
+        }
+        let enabled_all = enabled_out.join("\n");
+        for (needle, what) in [
+            ("立即清理一次", "自动清理动作"),
+            ("上次清理：2026-12-22", "自动清理结果"),
+        ] {
+            let found = enabled_all.contains(needle);
+            crate::logi!("  {} {what}（{needle}）", if found { "OK  " } else { "MISS" });
+            ok &= found;
+        }
+    } else {
+        crate::logi!("  MISS 自动清理启用态菜单构建失败");
+        ok = false;
+    }
     crate::logi!("自检结论: {}", if ok { "PASS" } else { "FAIL" });
     ok
+}
+
+/// 自检：把一个带标记的临时文件放进回收站，再用自动清理的删除链路删掉它。
+/// 只操作本次自检创建的项目，不会碰回收站里的其他内容。
+pub fn run_cleanup_selftest() {
+    crate::logi!("=== 自检：回收站枚举与单项永久删除 ===");
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join("bt-selftest");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("bt-cleanup-selftest-{stamp}.txt"));
+    if std::fs::write(&file, MARKER).is_err() {
+        crate::loge!("无法创建测试文件: {}", file.display());
+        return;
+    }
+    let path = file.display().to_string();
+    let needle = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::logi!("测试文件: {path}");
+
+    let before = recycle_state::item_count().unwrap_or(-1);
+    if !set_hdrop_clipboard(&path) {
+        crate::loge!("写入剪贴板 CF_HDROP 失败");
+        return;
+    }
+    let data = unsafe { OleGetClipboard() };
+    let Ok(data) = data else {
+        crate::loge!("OleGetClipboard 失败");
+        return;
+    };
+    let recycled = unsafe { drop_target::recycle_data_object(&data) };
+    let after_recycle = recycle_state::item_count().unwrap_or(-1);
+    crate::logi!(
+        "放入回收站: {:?}，条目 {} -> {}",
+        recycled.as_ref().map(|s| *s),
+        before,
+        after_recycle
+    );
+
+    // 与生产自动清理一样，枚举和 shell 删除都放到独立 STA 工作线程执行。
+    let worker_needle = needle.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let result: Result<(usize, String, (usize, usize, bool)), String> = (|| {
+            let items = cleanup::items_for_test()?;
+            let len = items.len();
+            let (name, item) = items
+                .into_iter()
+                .find(|(name, _)| name.contains(&worker_needle))
+                .ok_or_else(|| format!("未找到测试项目: {worker_needle}"))?;
+            let deleted = cleanup::delete_items_for_test(std::slice::from_ref(&item));
+            Ok((len, name, deleted))
+        })();
+        if com.is_ok() {
+            unsafe { CoUninitialize() };
+        }
+        let _ = tx.send(result);
+    });
+    let (items_len, found_name, (deleted, failed, aborted)) = match rx.recv() {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            crate::loge!("工作线程清理失败: {e}");
+            crate::logi!("自检结论: FAIL");
+            let purged = purge_pairs();
+            crate::logi!("失败兜底：清理测试条目 {purged} 个");
+            return;
+        }
+        Err(_) => {
+            crate::loge!("工作线程未返回结果");
+            crate::logi!("自检结论: FAIL");
+            return;
+        }
+    };
+    crate::logi!("枚举到 {items_len} 个回收站项目，找到测试项目: {found_name}");
+    let after = recycle_state::item_count().unwrap_or(-1);
+    let still_present = cleanup::items_for_test()
+        .map(|v| v.iter().any(|(n, _)| n.contains(&needle)))
+        .unwrap_or(true);
+    crate::logi!(
+        "永久删除: deleted={deleted} failed={failed} aborted={aborted}，条目 {} -> {}，仍存在={}",
+        after_recycle,
+        after,
+        still_present
+    );
+
+    let ok = recycled.is_ok()
+        && after_recycle == before + 1
+        && deleted == 1
+        && failed == 0
+        && !still_present
+        && after == before;
+    crate::logi!("自检结论: {}", if ok { "PASS" } else { "FAIL" });
+
+    // 失败时兜底清掉本次自检的 $R/$I 配对，避免留下测试垃圾。
+    if still_present {
+        let purged = purge_pairs();
+        crate::logi!("失败兜底：清理测试条目 {purged} 个");
+    }
+
+    unsafe {
+        let _ = windows::Win32::System::Ole::OleSetClipboard(
+            None::<&windows::Win32::System::Com::IDataObject>,
+        );
+        if OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
 }

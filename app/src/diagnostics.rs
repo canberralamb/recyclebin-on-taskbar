@@ -45,8 +45,25 @@ pub fn export() -> Result<PathBuf, String> {
     let _ = writeln!(s, "系统: {}", os_version());
     let _ = writeln!(s, "\n[配置]");
     let _ = writeln!(s, "显示回收站图标: {}", cfg.show_recycle_bin);
+    let _ = writeln!(s, "显示回收站占用空间: {}", cfg.show_bin_size);
     let _ = writeln!(s, "对齐守护: {:?}", cfg.align_guard);
     let _ = writeln!(s, "开机自启: {}", crate::platform::startup::is_enabled());
+    let _ = writeln!(
+        s,
+        "自动清理: {}",
+        if cfg.cleanup_days == 0 {
+            "关闭".to_string()
+        } else {
+            format!("保留 {} 天", cfg.cleanup_days)
+        }
+    );
+    let _ = writeln!(
+        s,
+        "上次清理: {}（删除 {}，失败 {}）",
+        crate::shell::cleanup::format_date_key(cfg.last_cleanup_date),
+        cfg.last_cleanup_deleted,
+        cfg.last_cleanup_failed
+    );
 
     let _ = writeln!(s, "\n[任务栏几何]");
     for class in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {

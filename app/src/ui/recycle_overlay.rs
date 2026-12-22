@@ -20,9 +20,11 @@ use crate::platform::taskbar::{self, TaskbarInfo};
 use crate::shell::context_menu;
 use crate::shell::drop_target::{BinDropTarget, DropEvent};
 use crate::shell::ops;
-use crate::shell::recycle_state;
+use crate::shell::recycle_state::{self, BinStatus};
 use crate::ui::hover::{self, Fade};
+use crate::ui::size_label;
 use crate::ui::surface::{IconImage, Surface};
+use crate::ui::text;
 use crate::ui::theme::Theme;
 use crate::util::{pcw, w};
 
@@ -48,6 +50,12 @@ pub struct Overlay {
     fade: Fade,
     anim_timer_on: bool,
     pub bin_empty: bool,
+    bin_size: i64,
+    label_img: Option<IconImage>,
+    label_text: String,
+    label_font_px: i32,
+    label_dark: bool,
+    label_show: bool,
     hover: bool,
     drop_hover: bool,
     pressed: bool,
@@ -118,10 +126,8 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
         }
         WM_BIN_CHANGED => {
             let empty = wp.0 != 0;
-            if empty != ov.bin_empty {
-                ov.bin_empty = empty;
-                ov.render();
-            }
+            let size = lp.0 as i64;
+            ov.set_bin_state(empty, size);
             LRESULT(0)
         }
         WM_RELAYOUT => {
@@ -187,7 +193,7 @@ impl Overlay {
     pub fn create(
         taskbar: TaskbarInfo,
         cfg: Rc<RefCell<Config>>,
-        bin_empty: bool,
+        bin: BinStatus,
     ) -> Result<Box<Overlay>> {
         ensure_class()?;
         unsafe {
@@ -218,7 +224,13 @@ impl Overlay {
                 mask: Vec::new(),
                 fade: Fade::new(),
                 anim_timer_on: false,
-                bin_empty,
+                bin_empty: bin.empty,
+                bin_size: bin.size,
+                label_img: None,
+                label_text: String::new(),
+                label_font_px: 0,
+                label_dark: false,
+                label_show: false,
                 hover: false,
                 drop_hover: false,
                 pressed: false,
@@ -289,10 +301,16 @@ impl Overlay {
 
     pub fn reload_theme(&mut self) {
         self.theme = Theme::load();
+        self.ensure_label();
         self.sync_plate();
         if self.shown {
             self.render();
         }
+    }
+
+    /// 配置变化（例如切换“显示占用空间”）后重建标签并重排。
+    pub fn reload_config(&mut self) {
+        self.layout();
     }
 
     pub fn reload_config_visibility(&mut self) {
@@ -340,12 +358,15 @@ impl Overlay {
         }
     }
 
-    /// 外部（异步查询结果）更新空/满状态
-    pub fn set_bin_empty(&mut self, empty: bool) {
-        if empty != self.bin_empty {
-            self.bin_empty = empty;
-            self.render();
+    /// 外部（异步查询结果）更新空/满状态与占用大小。
+    pub fn set_bin_state(&mut self, empty: bool, size: i64) {
+        let size = size.max(0);
+        if empty == self.bin_empty && size == self.bin_size {
+            return;
         }
+        self.bin_empty = empty;
+        self.bin_size = size;
+        self.layout();
     }
 
     /// 光标是否落在叠加层（即任务栏按钮格）内
@@ -595,14 +616,51 @@ impl Overlay {
         }
     }
 
+    /// 按当前大小/DPI/主题/配置重建文字位图（缓存命中时不重新光栅化）。
+    fn ensure_label(&mut self) {
+        let show = self.cfg.borrow().show_bin_size;
+        let font_px = dpi::px(hover::LABEL_FONT_LOGICAL, self.taskbar.dpi).max(8);
+        let text = size_label::format_size(self.bin_size);
+        let dark = self.theme.dark;
+        if self.label_text == text
+            && self.label_font_px == font_px
+            && self.label_dark == dark
+            && self.label_show == show
+        {
+            return;
+        }
+        self.label_text = text.clone();
+        self.label_font_px = font_px;
+        self.label_dark = dark;
+        self.label_show = show;
+        self.label_img = if show {
+            let (rgb, alpha) = self.theme.text_primary();
+            text::render_label(&text, font_px, rgb, alpha)
+        } else {
+            None
+        };
+        if show && self.label_img.is_none() {
+            crate::logw!("占用空间标签渲染失败（仅显示图标）");
+        }
+    }
+
     pub fn layout(&mut self) {
+        self.ensure_label();
         let dpi = self.taskbar.dpi;
-        let win_w = dpi::px(hover::PLATE_W_LOGICAL, dpi).max(8);
         let win_h = dpi::px(hover::PLATE_H_LOGICAL, dpi).max(8);
         let icon_px = dpi::px(hover::ICON_LOGICAL, dpi).max(8);
+        let pad = dpi::px(hover::LABEL_PAD_LOGICAL, dpi).max(4);
+        let gap = if self.label_img.is_some() {
+            dpi::px(hover::LABEL_GAP_LOGICAL, dpi).max(0)
+        } else {
+            0
+        };
+        let label_w = self.label_img.as_ref().map(|l| l.w).unwrap_or(0);
+        let win_w = (pad * 2 + icon_px + gap + label_w).max(8);
         let radius = hover::PLATE_RADIUS_LOGICAL * dpi::scale(dpi);
         let rc = self.anchor_rect(win_w, win_h);
 
+        let icon_changed = icon_px != self.icon_px || self.icons.is_none();
         let size_changed = win_w != self.win_w
             || win_h != self.win_h
             || icon_px != self.icon_px
@@ -621,14 +679,16 @@ impl Overlay {
                 }
             }
             self.mask = hover::rounded_rect_mask(win_w, win_h, radius);
-            let loaded = recycle_state::load_icons(icon_px);
-            if loaded.is_none() {
-                crate::logw!("回收站图标加载失败（使用纯色圆兜底）");
+            if icon_changed {
+                let loaded = recycle_state::load_icons(icon_px);
+                if loaded.is_none() {
+                    crate::logw!("回收站图标加载失败（使用纯色圆兜底）");
+                }
+                self.icons = Some(loaded.unwrap_or_else(|| {
+                    let f = recycle_state::fallback_icon(icon_px);
+                    (f.clone(), f)
+                }));
             }
-            self.icons = Some(loaded.unwrap_or_else(|| {
-                let f = recycle_state::fallback_icon(icon_px);
-                (f.clone(), f)
-            }));
         }
 
         unsafe {
@@ -671,7 +731,6 @@ impl Overlay {
             return;
         }
         let rc = self.anchor_rect(self.win_w, self.win_h);
-        let win_w = self.win_w;
         let win_h = self.win_h;
         let icon_px = self.icon_px;
 
@@ -694,9 +753,29 @@ impl Overlay {
             .icons
             .as_ref()
             .map(|(empty, full)| if bin_empty { empty } else { full });
-        let icon_x = (win_w - icon_px) / 2;
+        let dpi = self.taskbar.dpi;
+        let pad = dpi::px(hover::LABEL_PAD_LOGICAL, dpi).max(4);
+        let gap = if self.label_img.is_some() {
+            dpi::px(hover::LABEL_GAP_LOGICAL, dpi).max(0)
+        } else {
+            0
+        };
+        let icon_x = pad;
         let icon_y = (win_h - icon_px) / 2;
-        surface.compose(&self.mask, plate, icon, icon_x, icon_y);
+        let label_x = pad + icon_px + gap;
+        let label_y = self
+            .label_img
+            .as_ref()
+            .map(|l| (win_h - l.h) / 2)
+            .unwrap_or(0);
+        surface.compose(
+            &self.mask,
+            plate,
+            icon,
+            icon_x,
+            icon_y,
+            self.label_img.as_ref().map(|l| (l, label_x, label_y)),
+        );
 
         if let Err(e) = surface.upload(self.hwnd, rc.left, rc.top) {
             crate::logw!("UpdateLayeredWindow 失败: {e:?}");

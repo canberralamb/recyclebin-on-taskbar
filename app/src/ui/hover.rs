@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 /// WinUI `BrushTransition` 的时长（原版 XAML：`0:0:0.083`）。
 pub const FADE_MS: u64 = 83;
-/// 悬停底板尺寸（逻辑像素）。原版按钮 44×48，底板上下各留 4 px。
-pub const PLATE_W_LOGICAL: f32 = 44.0;
+/// 悬停底板高度（逻辑像素）。原版按钮 44×48，底板上下各留 4 px；
+/// 宽度由图标与占用空间标签动态计算（仅图标时 9+26+9=44）。
 pub const PLATE_H_LOGICAL: f32 = 40.0;
 /// 原版任务栏按钮的默认圆角。
 pub const PLATE_RADIUS_LOGICAL: f32 = 4.0;
@@ -19,6 +19,12 @@ pub const PLATE_RADIUS_LOGICAL: f32 = 4.0;
 pub const ICON_LOGICAL: f32 = 26.0;
 /// 叠加层距任务栏左边缘的间距（逻辑像素）。
 pub const MARGIN_LOGICAL: f32 = 6.0;
+/// 占用空间标签的字号（逻辑像素），与 Win11 任务栏时钟的 12 px 对齐。
+pub const LABEL_FONT_LOGICAL: f32 = 12.0;
+/// 图标与标签之间的间距（逻辑像素）。
+pub const LABEL_GAP_LOGICAL: f32 = 6.0;
+/// 胶囊左右内边距（逻辑像素）。图标单独显示时 9+26+9=44，与原版按钮同宽。
+pub const LABEL_PAD_LOGICAL: f32 = 9.0;
 
 /// 预乘 BGRA 浮点颜色（0..=255），用于线性插值。
 pub type Color = [f32; 4];

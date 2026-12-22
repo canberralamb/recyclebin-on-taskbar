@@ -6,6 +6,7 @@
 > **Phase 1 已完成**：功能1 MVP 已实现并通过验收（含真实拖拽、explorer 重启恢复），见 [PHASE1.md](./PHASE1.md)。
 > **Phase 5 已完成**：托盘菜单去重、Win11 原版悬停动画对齐、渲染/轮询性能优化，见 [PHASE5.md](./PHASE5.md)。
 > **Phase 6 已完成**：按用户要求，所有设置项全部放回托盘右键菜单，设置窗口已移除，见 [PHASE6.md](./PHASE6.md)。
+> **Phase 8 已完成**：v0.1.3 实现图标旁占用空间标签、按删除时间保留 7/30/90 天的自动清理，见 [PHASE8.md](./PHASE8.md)。
 
 ---
 
@@ -521,6 +522,13 @@ Win11 任务栏是 XAML，`MSTaskListWClass` 已不存在 → 只能走 **UI Aut
 - 验证：启动后立刻悬停、光标先停在图标上再启动各 3 次，采样均无 `APPSTARTING`；
   单元测试 4 passed，三项自检 PASS；
 - 版本保持 0.1.2，重新打包（exe 464,896 字节）。
+
+### Phase 8 · v0.1.3：占用空间标签与自动清理（✅ 已完成，见 [PHASE8.md](./PHASE8.md)）
+
+- Feature 1：后台查询 `SHQueryRecycleBinW` 的 `i64Size`，在图标旁绘制与任务栏时钟风格一致的标签；托盘菜单可关闭。
+- Feature 2：按 `System.Recycle.DateDeleted` 保留 7/30/90 天，每天 03:00 检查、错过补跑；
+  `IFileOperation` 永久删除，启用/手动执行前确认，只在程序运行时生效。
+- Feature 3（最右侧槽位 / 注入布局模块）按约定不进入 v0.1.3，另开实验分支。
 
 ## 9. 决策记录
 

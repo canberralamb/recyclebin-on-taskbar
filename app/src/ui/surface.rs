@@ -63,6 +63,7 @@ impl Surface {
     /// - `mask`：圆角底板的抗锯齿覆盖率（0..=255），长度必须为 `w*h`；
     /// - `plate`：预乘 BGRA 的底板颜色；
     /// - `icon`：预乘 BGRA 图标，左上角位于 `(icon_x, icon_y)`。
+    /// - `label`：可选的预乘 BGRA 文字位图，左上角位于 `(label_x, label_y)`。
     ///
     /// 全程整数运算，不分配内存，也不对图标做逐帧重采样。
     pub fn compose(
@@ -72,6 +73,7 @@ impl Surface {
         icon: Option<&IconImage>,
         icon_x: i32,
         icon_y: i32,
+        label: Option<(&IconImage, i32, i32)>,
     ) {
         let n = (self.w * self.h) as usize;
         debug_assert_eq!(mask.len(), n);
@@ -95,32 +97,39 @@ impl Surface {
         }
 
         if let Some(icon) = icon {
-            let x0 = icon_x.max(0);
-            let y0 = icon_y.max(0);
-            let x1 = (icon_x + icon.w).min(self.w);
-            let y1 = (icon_y + icon.h).min(self.h);
-            for y in y0..y1 {
-                for x in x0..x1 {
-                    let si = (((y - icon_y) * icon.w + (x - icon_x)) * 4) as usize;
-                    let sa = icon.bgra[si + 3] as u32;
-                    if sa == 0 {
-                        continue;
-                    }
-                    let inv = 255 - sa;
-                    let di = ((y * self.w + x) * 4) as usize;
-                    for c in 0..4 {
-                        let s = icon.bgra[si + c] as u32;
-                        let d = self.pixels[di + c] as u32;
-                        self.pixels[di + c] = (s + (d * inv + 127) / 255).min(255) as u8;
-                    }
-                }
-            }
+            self.blend_image(icon, icon_x, icon_y);
+        }
+        if let Some((label, label_x, label_y)) = label {
+            self.blend_image(label, label_x, label_y);
         }
 
         // 透明区域给 1/255 alpha，让整块区域都能收到鼠标消息
         for px in self.pixels.chunks_exact_mut(4) {
             if px[3] == 0 {
                 px[3] = 1;
+            }
+        }
+    }
+
+    fn blend_image(&mut self, image: &IconImage, image_x: i32, image_y: i32) {
+        let x0 = image_x.max(0);
+        let y0 = image_y.max(0);
+        let x1 = (image_x + image.w).min(self.w);
+        let y1 = (image_y + image.h).min(self.h);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let si = (((y - image_y) * image.w + (x - image_x)) * 4) as usize;
+                let sa = image.bgra[si + 3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let inv = 255 - sa;
+                let di = ((y * self.w + x) * 4) as usize;
+                for c in 0..4 {
+                    let s = image.bgra[si + c] as u32;
+                    let d = self.pixels[di + c] as u32;
+                    self.pixels[di + c] = (s + (d * inv + 127) / 255).min(255) as u8;
+                }
             }
         }
     }

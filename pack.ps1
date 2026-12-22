@@ -32,7 +32,7 @@ if (-not $version) {
     $m = Select-String -Path $cargoToml -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1
     if ($m) { $version = $m.Matches[0].Groups[1].Value }
 }
-if (-not $version) { $version = '0.1.2' }
+if (-not $version) { $version = '0.1.3' }
 $name = "recyclebin-on-taskbar-$version"
 $out = Join-Path $root "dist\$name"
 if (Test-Path $out) { Remove-Item $out -Recurse -Force }

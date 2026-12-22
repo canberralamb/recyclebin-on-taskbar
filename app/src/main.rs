@@ -86,6 +86,13 @@ fn main() {
         let ok = selftest::run_tray_menu_selftest();
         std::process::exit(if ok { 0 } else { 2 });
     }
+    if args.iter().any(|a| a == "--selftest-cleanup") {
+        selftest::run_cleanup_selftest();
+        unsafe {
+            windows::Win32::System::Ole::OleUninitialize();
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--purge-test-items") {
         let n = selftest::purge_test_items();
         crate::logi!("已清理测试条目: {n}");
@@ -160,9 +167,11 @@ fn main() {
     platform::startup::migrate_legacy();
     let cfg = config::Config::load();
     crate::logi!(
-        "config: show_bin={} align_guard={:?}",
+        "config: show_bin={} show_bin_size={} align_guard={:?} cleanup_days={}",
         cfg.show_recycle_bin,
-        cfg.align_guard
+        cfg.show_bin_size,
+        cfg.align_guard,
+        cfg.cleanup_days
     );
 
     if let Err(e) = app::run(cfg, autostart) {

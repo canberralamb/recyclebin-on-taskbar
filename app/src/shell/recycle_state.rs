@@ -12,11 +12,18 @@ use crate::util::{expand_env, pcw, reg_string, w};
 const CLSID_ICON_KEY: &str =
     r"Software\Microsoft\Windows\CurrentVersion\Explorer\CLSID\{645FF040-5081-101B-9F08-00AA002F954E}\DefaultIcon";
 
-/// 回收站条目数（全部驱动器）。失败返回 None。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BinStatus {
+    pub empty: bool,
+    pub count: i64,
+    pub size: i64,
+}
+
+/// 回收站状态（全部驱动器）。失败返回 None。
 ///
 /// 注意：`SHQueryRecycleBinW(NULL)` 会遍历所有驱动器，机械盘休眠/刚开机时可能阻塞数秒，
 /// 因此**只允许在后台线程调用**，不要放在消息循环里。
-pub fn item_count() -> Option<i64> {
+pub fn query() -> Option<BinStatus> {
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
         ..Default::default()
@@ -25,11 +32,16 @@ pub fn item_count() -> Option<i64> {
     if hr.is_err() {
         return None;
     }
-    Some(info.i64NumItems)
+    Some(BinStatus {
+        empty: info.i64NumItems == 0,
+        count: info.i64NumItems,
+        size: info.i64Size.max(0),
+    })
 }
 
-pub fn is_empty_opt() -> Option<bool> {
-    item_count().map(|n| n == 0)
+/// 回收站条目数（全部驱动器）。失败返回 None。
+pub fn item_count() -> Option<i64> {
+    query().map(|s| s.count)
 }
 
 fn icon_location(state: &str) -> Option<String> {
