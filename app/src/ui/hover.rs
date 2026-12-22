@@ -1,6 +1,6 @@
 //! 悬停高亮的几何与动画参数（对齐 Windows 11 24H2 任务栏按钮）。
 //!
-//! 数值来源见 `docs/PHASE5.md`（从本机 `Taskbar.View.dll` 的
+//! 数值来源见 `docs/ARCHITECTURE.md`（从本机 `Taskbar.View.dll` 的
 //! `Taskbar.TaskListButton` 模板反编译得到）：
 //! - `BackgroundElement` 的 `BackgroundTransition` 是 83 ms 的 `BrushTransition`（线性）；
 //! - 任务栏按钮 44×48，悬停底板 44×40，圆角 4（逻辑像素）；

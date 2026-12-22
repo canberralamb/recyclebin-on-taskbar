@@ -92,7 +92,7 @@
 - 只支持 **Windows 11**；任务栏必须**居中**。
 - 自动清理只在程序运行时执行；程序退出后不会清理。从回收站删除是永久删除，无法撤销。
 - 只做「回收站放到任务栏」这一件事：**不提供**任务栏尺寸 / 图标缩放 / Dock 放大动画
-  （尺寸调节做过又移除了，原因见 [docs/PLAN.md](./docs/PLAN.md) Phase 3）；
+  （尺寸调节做过又移除了，原因见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)）；
   悬停高亮是原版任务栏按钮风格的渐显底板，不是 Dock 式波浪放大。
 - 与 TranslucentTB 等任务栏美化工具天然共存：本程序只画自己的分层窗口，
   不注入、不改任务栏本身。
@@ -115,5 +115,5 @@
 | 目录 | 说明 |
 |---|---|
 | `app/` | 主程序（托盘、回收站叠加层、诊断） |
-| `docs/` | 设计与阶段记录（[PLAN.md](./docs/PLAN.md)、[PHASE1.md](./docs/PHASE1.md)、[PHASE4.md](./docs/PHASE4.md)、[PHASE5.md](./docs/PHASE5.md)、[PHASE6.md](./docs/PHASE6.md)、[PHASE7.md](./docs/PHASE7.md)、[PHASE8.md](./docs/PHASE8.md)） |
-| `spike/` | Phase 0 一次性验证工程，仅作历史证据保留，已从 workspace 排除，不参与正式构建 |
+| `docs/` | 当前架构与开发上下文（[ARCHITECTURE.md](./docs/ARCHITECTURE.md)）、Feature 3 右侧槽位实验计划（[FEATURE3_RIGHT_SLOT.md](./docs/FEATURE3_RIGHT_SLOT.md)） |
+| `spike/` | 早期验证工程，仅作历史参考，已从 workspace 排除，不参与正式构建 |

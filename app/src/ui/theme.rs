@@ -1,7 +1,7 @@
 //! 颜色主题（跟随系统深浅色 + 强调色）
 //!
 //! 悬停/按下底板的颜色取自 Windows 11 24H2 `Taskbar.View.dll` 的
-//! `ShellTaskbarItemFillColor*` 资源（见 `docs/PHASE5.md`）。
+//! `ShellTaskbarItemFillColor*` 资源（见 `docs/ARCHITECTURE.md`）。
 
 use windows::Win32::System::Registry::HKEY_CURRENT_USER;
 

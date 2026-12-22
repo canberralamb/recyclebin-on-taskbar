@@ -1,6 +1,6 @@
 //! 回收站叠加窗口：渲染、悬停态、点击、右键菜单、拖放
 //!
-//! 悬停交互对齐 Windows 11 任务栏按钮（参数见 `ui/hover.rs` 与 `docs/PHASE5.md`）：
+//! 悬停交互对齐 Windows 11 任务栏按钮（参数见 `ui/hover.rs` 与 `docs/ARCHITECTURE.md`）：
 //! 图标固定 26 px 不放大；44×40、4 px 圆角、低不透明度的底板在 83 ms 内线性渐显/渐隐。
 
 use std::cell::RefCell;
